@@ -18,12 +18,19 @@ set -euo pipefail
 BUILD_DIR=${1:?build dir}
 OUT_APK=${2:?output apk}
 SDK=${ANDROID_SDK_ROOT:-/opt/android-sdk}
+if [ ! -d "$SDK" ] && [ -d "$HOME/Library/Android/sdk" ]; then
+    SDK=$HOME/Library/Android/sdk
+fi
 BT=$(ls -d "$SDK"/build-tools/* | sort -V | tail -1)
 PLATFORM=$(ls -d "$SDK"/platforms/android-* | sort -V | tail -1)
 ANDROID_JAR="$PLATFORM/android.jar"
 HERE=$(cd "$(dirname "$0")" && pwd)
 APP="$HERE/../../android/app/src/main"
-SDL_JAVA=${SDL_ANDROID_JAVA:?path to SDL3 android-project/app/src/main/java}
+SDL_JAVA=${SDL_ANDROID_JAVA:-$(cd "$HERE/../.." && pwd)/thirdparty/sdl3/android-project/app/src/main/java}
+if [ ! -d "$SDL_JAVA" ] && [ -n "${REXSDK_DIR:-}" ]; then
+    SDL_JAVA=$REXSDK_DIR/thirdparty/sdl3/android-project/app/src/main/java
+fi
+[ -d "$SDL_JAVA" ] || { echo "SDL3 Java sources not found; set SDL_ANDROID_JAVA" >&2; exit 1; }
 KEYSTORE=${HARMONY_KEYSTORE:-$HOME/.harmony-android-debug.keystore}
 LIBS="$BUILD_DIR/android-libs/arm64-v8a"
 
@@ -44,7 +51,12 @@ RES="$APP/res"
 if [ -n "${HARMONY_ICON:-}" ]; then
     RES="$WORK/res"
     cp -r "$APP/res" "$RES"
-    python3 "$HERE/make-icons.py" "$HARMONY_ICON" "$RES"
+    PYTHON=${PYTHON:-python3}
+    if [ -n "${HARMONY_ICON_FULLBLEED:-}" ]; then
+        "$PYTHON" "$HERE/make-icons-fullbleed.py" "$HARMONY_ICON" "$RES" "${HARMONY_ICON_FOCUS:-centre}"
+    else
+        "$PYTHON" "$HERE/make-icons.py" "$HARMONY_ICON" "$RES"
+    fi
 fi
 "$BT/aapt2" compile --dir "$RES" -o "$WORK/res.zip"
 MANIFEST="$APP/AndroidManifest.xml"
@@ -58,7 +70,11 @@ fi
 echo "[3/5] Native libraries"
 mkdir -p "$WORK/stage/lib/arm64-v8a"
 NDK_DIR="$SDK/ndk/$(ls "$SDK/ndk" | sort -V | tail -1)"
-TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64"
+case "$(uname -s)" in
+    Darwin) NDK_HOST_TAG=darwin-x86_64 ;;
+    *)      NDK_HOST_TAG=linux-x86_64 ;;
+esac
+TOOLCHAIN="$NDK_DIR/toolchains/llvm/prebuilt/$NDK_HOST_TAG"
 cp "$LIBS"/*.so "$WORK/stage/lib/arm64-v8a/"
 cp "$TOOLCHAIN/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$WORK/stage/lib/arm64-v8a/"
 # The build keeps debug info for symbolizing crashes; the APK ships stripped

@@ -33,6 +33,35 @@ std::string FirstError(const gd::ValidationResult& result, const char* fallback)
   return result.errors.empty() ? fallback : result.errors.front();
 }
 
+// The extracted-folder fallback path has no STFS inventory, so any extra content
+// shipped next to the base game as raw STFS packages (base "game/assets" +
+// sibling "game/dlc") is installed here. Returns how many packages ended up
+// installed; failures are skipped so a single odd package cannot block the game.
+std::size_t InstallDlcSiblingFolder(const fs::path& source, const fs::path& content_root) {
+  std::error_code ec;
+  fs::path dlc_dir = source / "dlc";
+  if (!fs::is_directory(dlc_dir, ec)) {
+    dlc_dir = source.parent_path() / "dlc";
+    ec.clear();
+  }
+  if (!fs::is_directory(dlc_dir, ec)) return 0;
+
+  harmony::dlc::DlcManager manager(content_root, gd::kTitleId);
+  const fs::path staging = content_root / "dlc.importing";
+  size_t installed = 0;
+  for (fs::directory_iterator it(dlc_dir, ec), end; it != end && !ec; it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const std::string content_id = it->path().filename().string();
+    if (manager.is_installed(content_id)) {
+      ++installed;
+      continue;
+    }
+    if (manager.install(it->path(), staging, false).success) ++installed;
+  }
+  fs::remove_all(staging, ec);
+  return installed;
+}
+
 }  // namespace
 
 // 2 = base game and TU2 ready, 1 = base game only, 0 = no usable game data.
@@ -84,8 +113,13 @@ Java_net_dojutsu_harmony_GameFiles_nativeImport(JNIEnv* env, jclass, jstring sou
       const auto result = gd::Import(options);
       if (!result.valid || !gd::ValidateTu2Root(options.destination).valid)
         return ToJava(env, "ERR:" + FirstError(result, "The copied game files did not verify."));
-      return ToJava(env, "OK:Game files copied (version " +
-                             gd::FormatVersion(result.identity.version) + ").");
+      std::string fallback_summary = "Game files copied (version " +
+                                     gd::FormatVersion(result.identity.version) + ").";
+      if (!dlc_root.empty()) {
+        const std::size_t extra = InstallDlcSiblingFolder(options.source, dlc_root);
+        if (extra) fallback_summary += " Extra content: " + std::to_string(extra) + " added.";
+      }
+      return ToJava(env, "OK:" + fallback_summary);
     }
 
     const auto result = gd::ImportAggregate(options, &inventory);

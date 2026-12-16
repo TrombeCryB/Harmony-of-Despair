@@ -10,3 +10,16 @@ harmonyrecomp-user.cfg
 /dist/
 __pycache__/
 *.pyc
+
+# Local Android packages, signatures, cache records and device data
+*.apk
+*.idsig
+*.keystore
+*.jks
+*.xsh
+*.xpso
+/HoD/
+/Android/data/
+/game-data/
+/game/
+/tools/android/zh/seed.h
