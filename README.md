@@ -1,5 +1,13 @@
 # 恶魔城：绝望的和声 · Android 中文增强版
 
+## Android 0.43-gl.8 性能更新
+
+[构建方法、实测数据和存档说明](docs/ANDROID-CANVAS.md) · [运行库补丁](thirdparty/patches/rexglue-android-canvas.patch)
+
+此版本保留原版界面，优化战斗中的函数调度、二维范围计算和触控读取，采用 hod-port 的 GLES Canvas 输出画面。安装后显示为 **Harmony of Despair**，包名为 `net.dojutsu.harmony.smooth`。下方 APK 链接仍对应早期的 0.43 中文版。两个应用的存档目录独立，换包前请先备份。
+
+## Android 0.43 中文版
+
 [下载 Android 0.43 中文版 APK](https://github.com/TrombeCryB/Harmony-of-Despair/releases/download/android-0.43-zh.1/HarmonyRecomp-Android-0.43-zh.apk) · [发布说明与校验值](https://github.com/TrombeCryB/Harmony-of-Despair/releases/tag/android-0.43-zh.1) · [Android 源码与使用说明](https://github.com/TrombeCryB/Harmony-of-Despair/tree/android-zh#readme)
 
 本分支基于 [Dojutsu 的 Android 0.43](https://github.com/Dojutsu/Harmony-of-Despair/commit/e26016f28e6eb28888a5118e0436c3efc3c7ffef)，适用于 ARM64 安卓设备。在联想 Y700、Android 16 上做过实机测试。**公开发布只提供启动器和工具。游戏本体、TU2 更新、DLC 和中文文本请自行准备。**

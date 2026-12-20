@@ -23,3 +23,8 @@ __pycache__/
 /game-data/
 /game/
 /tools/android/zh/seed.h
+
+# Local Android signing and build inputs
+*.p12
+release.pass
+/.local-android/

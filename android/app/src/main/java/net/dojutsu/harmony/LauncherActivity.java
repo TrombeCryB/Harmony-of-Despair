@@ -218,7 +218,7 @@ public class LauncherActivity extends Activity {
     }
 
     private boolean hasFileAccess() {
-        return Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
+        return GameFiles.useLocal(this) || Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
     }
 
     /** Shows the setup step only while the game files are missing, and holds the play buttons until then. */
@@ -329,6 +329,15 @@ public class LauncherActivity extends Activity {
     private String ensureXuid(SharedPreferences prefs) {
         String existing = prefs.getString(PREF_XUID, null);
         if (existing != null) return existing;
+        // A single copied save identifies the local profile. Never embed personal IDs in the APK.
+        File[] profiles = new File(filesRoot(), "user").listFiles(f ->
+                f.getName().matches("[0-9A-F]{16}") && !"0000000000000000".equals(f.getName())
+                && !DEFAULT_XUID_HEX.equals(f.getName()) && new File(f, "58410A7A/00000001").isDirectory());
+        if (profiles != null && profiles.length == 1) {
+            String id = Long.toUnsignedString(Long.parseUnsignedLong(profiles[0].getName(), 16));
+            prefs.edit().putString(PREF_XUID, id).apply();
+            return id;
+        }
         SecureRandom random = new SecureRandom();
         long value;
         do {

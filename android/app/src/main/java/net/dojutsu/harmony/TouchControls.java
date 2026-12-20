@@ -41,6 +41,9 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     static native void nativeSetButton(int button, boolean down);
     static native void nativeSetAxis(int axis, int value);
     static native int nativePresence();
+    private static native void nativeFlushPad();
+    private static native void nativeTimePress(int button, long uptimeMillis);
+    private long lastTouch;
 
     private static final class Control {
         final int id;
@@ -261,12 +264,14 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
 
     @Override
     public boolean onTouchEvent(MotionEvent event) {
+        lastTouch = event.getEventTime();
         int action = event.getActionMasked();
         int index = event.getActionIndex();
         switch (action) {
             case MotionEvent.ACTION_DOWN:
                 // A touch that starts away from every control goes to the game as before.
                 if (grab(event.getX(), event.getY()) == NONE) return false;
+                requestUnbufferedDispatch(event);
                 // fall through
             case MotionEvent.ACTION_POINTER_DOWN: {
                 int id = event.getPointerId(index);
@@ -391,9 +396,11 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             if (i >= TRIGGER_BASE) {
                 nativeSetAxis(i - TRIGGER_BASE, next[i] ? 32767 : -32768);
             } else {
+                if (next[i] && i <= Y) nativeTimePress(i, lastTouch);
                 nativeSetButton(i, next[i]);
             }
         }
+        if (changed && attached) nativeFlushPad();
         if (tap) buzz();
         if (changed) invalidate();
     }

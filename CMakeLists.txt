@@ -97,6 +97,24 @@ else()
     rexglue_setup_target(harmonyrecomp GPU_PLUGINS xenos)
 endif()
 
+# Compile only the Android entrypoint against the matching prebuilt runtime.
+# Keep DLC and SDL from the 0.43-zh package, including their external ABI.
+if(ANDROID AND HOD_ANDROID_LIBS AND REXSDK_DIR)
+    add_library(hod_main SHARED
+        ${HARMONYRECOMP_SOURCES} src/android_main.cpp src/native_bounds.cpp
+        "${REXSDK_DIR}/src/ui/windowed_app_main_sdl.cpp"
+        "${REXSDK_DIR}/src/ui/rex_app.cpp"
+        $<TARGET_OBJECTS:harmonyrecomp_recomp>)
+    set_target_properties(hod_main PROPERTIES OUTPUT_NAME main
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/hod")
+    target_include_directories(hod_main PRIVATE $<TARGET_PROPERTY:harmonyrecomp,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(hod_main PRIVATE REXGLUE_BUILD_CONFIG="Release"
+        REXGLUE_CUSTOM_ENTRYPOINT=1 REX_HAS_VULKAN=1 SPDLOG_COMPILED_LIB SPDLOG_FMT_EXTERNAL)
+    target_compile_options(hod_main PRIVATE -fexperimental-library -ffp-contract=off -g0)
+    target_link_directories(hod_main PRIVATE "${REXSDK_DIR}/out/linux-arm64")
+    target_link_libraries(hod_main PRIVATE -lrexruntime -lSDL3 android log -lspdlog -lfmt)
+endif()
+
 if(ANDROID)
     # Host-side tools and tests are not built for the device.
     return()

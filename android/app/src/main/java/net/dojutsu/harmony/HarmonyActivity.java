@@ -69,7 +69,13 @@ public class HarmonyActivity extends SDLActivity {
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+        if (GameFiles.useLocal(this)) {
+            try {
+                android.system.Os.setenv("HARMONY_GAME_ROOT", GameFiles.GAME_ROOT.getAbsolutePath(), true);
+            } catch (android.system.ErrnoException e) {
+                throw new IllegalStateException(e);
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             Toast.makeText(this, "Harmony needs 'All files access' to read the game data in /sdcard/HoD",
                     Toast.LENGTH_LONG).show();
             Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
@@ -78,6 +84,7 @@ public class HarmonyActivity extends SDLActivity {
         }
         CrashReport.installJavaHandler(this);
         super.onCreate(savedInstanceState);
+        FramePacing.apply(this, mLayout);
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
             if (wifi != null) {
@@ -138,6 +145,21 @@ public class HarmonyActivity extends SDLActivity {
         handler.removeCallbacks(poll);
         if (touchControls != null) touchControls.release();
         super.onDestroy();
+    }
+
+    // Android TV remotes and virtual gamepads may produce keys without a device id.
+    @Override public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (event.getDeviceId() < 0 && event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD)) {
+            for (int id : android.view.InputDevice.getDeviceIds()) {
+                android.view.InputDevice pad = android.view.InputDevice.getDevice(id);
+                if (pad == null || !pad.supportsSource(android.view.InputDevice.SOURCE_GAMEPAD)) continue;
+                if (event.getAction() == android.view.KeyEvent.ACTION_DOWN)
+                    return org.libsdl.app.SDLControllerManager.onNativePadDown(id, event.getKeyCode());
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP)
+                    return org.libsdl.app.SDLControllerManager.onNativePadUp(id, event.getKeyCode());
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     private File filesRoot() {

@@ -13,8 +13,19 @@ final class GameFiles {
     static final int READY = 2;
 
     /** Where android_main.cpp tells the game to read its data from. */
-    static final File GAME_ROOT = new File(Environment.getExternalStorageDirectory(), "HoD");
-    static final File GAME_DATA = new File(GAME_ROOT, "game-data");
+    static File GAME_ROOT = new File(Environment.getExternalStorageDirectory(), "HoD");
+    static File GAME_DATA = new File(GAME_ROOT, "game-data");
+
+    // Prefer a per-installation copy. No broad storage permission is needed in this mode.
+    static boolean useLocal(android.content.Context context) {
+        File root = context.getExternalFilesDir(null);
+        if (root == null) return false;
+        File local = new File(root, "HoD");
+        if (!new File(local, "game-data/default.xex").isFile()) return false;
+        GAME_ROOT = local;
+        GAME_DATA = new File(local, "game-data");
+        return true;
+    }
 
     private static boolean loaded;
     private static String loadError;
