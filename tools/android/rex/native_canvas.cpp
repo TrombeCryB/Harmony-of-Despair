@@ -43,6 +43,9 @@ struct Display {
         }
       } catch (...) {
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        glBindSampler(0, 0);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_CULL_FACE);
         sceneMode.store(0);
         routed.store(false);
         __android_log_print(ANDROID_LOG_ERROR, "HoDScene",
@@ -56,6 +59,9 @@ struct Display {
       std::lock_guard guard(sceneLock);
       if (wakeFd == wake) {
         wakeFd = -1;
+        routed.store(false);
+        sceneMode.store(0);
+        ++generation;
         pending.clear();
         pending.serial = 0;
       }
@@ -117,6 +123,13 @@ struct Display {
         wake = -1;
       }
     }
+    GLint limit = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    __android_log_print(4, "HoDCanvas", "GLES renderer=%s maxTexture=%d",
+                        glGetString(GL_RENDERER), limit);
+    // Maps may exceed 4096 texels. Devices below this limit can still
+    // use the Vulkan compositor without receiving partial GLES scenes.
+    if (limit < 8192) return false;
     sprites = std::make_unique<SceneGL>();
     canvas = std::make_unique<native19::Canvas>();
     matrix = glGetUniformLocation(canvas->program, "transform");
@@ -143,19 +156,46 @@ struct Display {
     window = ANativeWindow_fromSurface(env, output);
     if (!window) return false;
     surface = eglCreateWindowSurface(display, config, window, nullptr);
-    if (!surface || !eglMakeCurrent(display, surface, surface, context))
+    if (!surface) return false;
+    if (!eglMakeCurrent(display, surface, surface, context)) {
+      eglDestroySurface(display, surface);
+      surface = EGL_NO_SURFACE;
       return false;
+    }
     eglSwapInterval(display, 0);
     __android_log_print(ANDROID_LOG_INFO, "HoDCanvas",
                         "rebound output after %d frames", frames);
     return true;
   }
+  // A producer may deliver a frame between destruction of the native
+  // window and surfaceDestroyed. Keep the pbuffer and current GL context.
+  bool lostWindow(EGLint error) {
+    __android_log_print(5, "HoDCanvas", "EGL window error 0x%x", error);
+    if (error != EGL_BAD_SURFACE && error != EGL_BAD_NATIVE_WINDOW &&
+        error != EGL_BAD_CURRENT_SURFACE) return false;
+    if (!eglMakeCurrent(display, idle, idle, context)) return false;
+    if (surface) eglDestroySurface(display, surface);
+    surface = EGL_NO_SURFACE;
+    retries = 0;
+    return true;
+  }
+  int retries = 0;
   bool paint(const float* transform) {
+    if (!surface && window && retries < 3) {
+      ++retries;
+      surface = eglCreateWindowSurface(display, config, window, nullptr);
+      if (surface && !eglMakeCurrent(display, surface, surface, context)) {
+        eglDestroySurface(display, surface);
+        surface = EGL_NO_SURFACE;
+      }
+      if (surface) eglSwapInterval(display, 0);
+    }
     if (!surface) return true;
     EGLint w = 0, h = 0;
     if (!eglQuerySurface(display, surface, EGL_WIDTH, &w) ||
-        !eglQuerySurface(display, surface, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
-      return false;
+        !eglQuerySurface(display, surface, EGL_HEIGHT, &h))
+      return lostWindow(eglGetError());
+    if (w < 2 || h < 2) return true;
     int sw = std::min(w, h * 16 / 9), sh = sw * 9 / 16;
     if (!transform) {
       if (!sprites->paint(w, h, sw, sh)) return true;
@@ -173,7 +213,7 @@ struct Display {
       canvas->full({texture, 1920, 1080}, 0, 0, 1920, 1080);
       canvas->flush();
     }
-    if (!eglSwapBuffers(display, surface)) return false;
+    if (!eglSwapBuffers(display, surface)) return lostWindow(eglGetError());
     if (++frames == 1 || frames == 600)
       __android_log_print(ANDROID_LOG_INFO, "HoDCanvas",
                           "GLES3 native19 frame=%d target=%dx%d viewport=%dx%d",
@@ -211,4 +251,11 @@ extern "C" JNIEXPORT jboolean JNICALL
 Java_net_dojutsu_harmony_NativeCanvas_changeWindow(JNIEnv* env, jclass,
                                                    jobject output) {
   return current && current->change(env, output);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_net_dojutsu_harmony_NativeCanvas_trimCache(JNIEnv*, jclass) {
+  if (!current || !current->sprites) return;
+  trimRequested.store(true);
+  current->sprites->trim();
 }

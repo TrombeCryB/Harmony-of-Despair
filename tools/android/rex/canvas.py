@@ -19,8 +19,8 @@ def compile_canvas(out):
     # Palette flash uses the interpolated vertex color wherever the sampled
     # sprite has coverage, including nonzero alpha at filtered edges.
     assert 'pixel=texture(atlas,st)*bias;' in sprites
-    sprites=sprites.replace('uniform sampler2D atlas;', 'uniform sampler2D atlas; uniform bool flash;')
-    sprites=sprites.replace('pixel=texture(atlas,st)*bias;', 'vec4 t=texture(atlas,st); pixel=(flash && t.a>0.)?bias:t*bias;')
+    sprites=sprites.replace('uniform sampler2D atlas;', 'uniform sampler2D atlas; uniform bool flash; uniform vec4 floorColor;')
+    sprites=sprites.replace('pixel=texture(atlas,st)*bias;', 'vec4 t=texture(atlas,st); pixel=(flash && t.a>0.)?bias:max(t,floorColor)*bias;')
     (out/'port_sprites.inc').write_text(sprites,encoding='utf-8')
     # Use the platform's external texture directly, without glReadPixels or a CPU copy.
     for old,new in [

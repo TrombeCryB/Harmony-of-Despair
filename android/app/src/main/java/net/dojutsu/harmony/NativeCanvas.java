@@ -17,6 +17,7 @@ final class NativeCanvas {
     private static native boolean present(float[] transform);
     private static native boolean changeWindow(Surface output);
     private static native void close();
+    private static native void trimCache();
     private static native void setProducer(Surface producer,long draw);
     private static native long scene(int mode);
     private final float[] transform = new float[16];
@@ -62,12 +63,26 @@ final class NativeCanvas {
     }
     // Keep the producer, GL context, external texture and Vulkan target alive
     // across background/foreground. Only the screen EGLSurface is transient.
+    private volatile int windowEpoch;
+
+    void trim() {
+        handler.post(() -> { if (!stopped) trimCache(); });
+    }
     void attach(Surface output) {
-        handler.post(() -> {
-            if (!stopped && !changeWindow(output)) Log.e("HoDCanvas","Cannot restore EGL window");
-        });
+        int epoch = ++windowEpoch;
+        handler.post(() -> restore(output, epoch, 0));
+    }
+    private void restore(Surface output, int epoch, int attempt) {
+        if (stopped || epoch != windowEpoch) return;
+        if (output.isValid() && changeWindow(output)) return;
+        if (attempt < 5) {
+            handler.postDelayed(() -> restore(output, epoch, attempt + 1), 16L << attempt);
+        } else {
+            Log.e("HoDCanvas", "Cannot restore EGL window");
+        }
     }
     void detach() {
+        ++windowEpoch;
         CountDownLatch done=new CountDownLatch(1);
         handler.post(() -> {
             try { if (!stopped) changeWindow(null); }

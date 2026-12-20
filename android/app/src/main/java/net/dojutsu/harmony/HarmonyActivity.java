@@ -171,13 +171,87 @@ public class HarmonyActivity extends SDLActivity {
         }
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (pacing != null && (level == TRIM_MEMORY_UI_HIDDEN || level >= TRIM_MEMORY_BACKGROUND
+                || (level >= TRIM_MEMORY_RUNNING_LOW && level < TRIM_MEMORY_UI_HIDDEN))) {
+            pacing.trim();
+        }
+    }
+
     @Override protected void onDestroy() {
         if (game.get()==this) game.clear();
+        if (prompt != null) prompt.dismiss();
+        if (waitingPrompt != null) waitingPrompt.countDown();
         if (pacing != null) pacing.close();
         if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
         handler.removeCallbacks(poll);
         if (touchControls != null) touchControls.release();
         super.onDestroy();
+    }
+
+    private android.app.AlertDialog prompt;
+    private java.util.concurrent.CountDownLatch waitingPrompt;
+
+    // XamShowMessageBoxUI. Only the requesting worker waits for the result.
+    // Keep the guest button order and never accept a default on cancellation.
+    public int showSystemPrompt(String title, String message, String[] labels, int focus) {
+        if (Looper.myLooper() == Looper.getMainLooper()) return -2;
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(1);
+        int[] result = {-1};
+        if (!handler.post(() -> {
+            if (isFinishing() || isDestroyed() || prompt != null) {
+                done.countDown();
+                return;
+            }
+            try {
+                if (touchControls != null) touchControls.releaseAll();
+                String heading = title.isEmpty() ? "提示" : title;
+                TextView description = new TextView(this);
+                int pad = Math.round(20 * getResources().getDisplayMetrics().density);
+                description.setPadding(pad, pad, pad, pad / 2);
+                description.setTextColor(Color.WHITE);
+                description.setTextSize(17);
+                description.setText(message.isEmpty() ? heading : heading + "\n" + message);
+                description.setMaxHeight(getResources().getDisplayMetrics().heightPixels / 3);
+                description.setMovementMethod(android.text.method.ScrollingMovementMethod.getInstance());
+                android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this,
+                        android.R.style.Theme_Material_Dialog_Alert)
+                        .setCustomTitle(description)
+                        .setItems(labels, (d, which) -> result[0] = which)
+                        .create();
+                dialog.setCanceledOnTouchOutside(false);
+                dialog.setOnDismissListener(d -> {
+                    if (prompt == dialog) {
+                        prompt = null;
+                        waitingPrompt = null;
+                    }
+                    done.countDown();
+                });
+                dialog.setOnKeyListener((d, key, event) -> {
+                    if (key != android.view.KeyEvent.KEYCODE_BUTTON_B) return false;
+                    if (event.getAction() == android.view.KeyEvent.ACTION_UP) d.cancel();
+                    return true;
+                });
+                dialog.show();
+                prompt = dialog;
+                waitingPrompt = done;
+                dialog.getListView().requestFocus();
+                dialog.getListView().setSelection(Math.max(0, Math.min(focus, labels.length - 1)));
+                android.util.Log.i("HoDCanvas", "Android system prompt");
+            } catch (RuntimeException e) {
+                if (prompt != null) prompt.dismiss();
+                result[0] = -2;
+                done.countDown();
+            }
+        })) return -2;
+        boolean interrupted = false;
+        for (;;) {
+            try { done.await(); break; }
+            catch (InterruptedException e) { interrupted = true; }
+        }
+        if (interrupted) Thread.currentThread().interrupt();
+        return result[0];
     }
 
     // Android TV remotes and virtual gamepads may produce keys without a device id.

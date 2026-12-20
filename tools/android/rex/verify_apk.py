@@ -1,9 +1,25 @@
+import struct,collections
 import sys,zipfile,subprocess as sp,hashlib,os
 from pathlib import Path
 orig, apk, lib, ndk, w=map(Path,sys.argv[1:])
 with zipfile.ZipFile(orig) as a, zipfile.ZipFile(apk) as b:
     names={n for n in a.namelist() if n.endswith('.so')}
     assert names|{"lib/arm64-v8a/libhodcanvas.so"}=={n for n in b.namelist() if n.endswith('.so')}
+    # ELF64 program headers. Extracted libraries still need compatible
+    # PT_LOAD segment layout on 16 KiB Android kernels.
+    alignment=collections.Counter()
+    small=[]
+    for n in b.namelist():
+        if not n.endswith('.so'):continue
+        raw=b.read(n)
+        assert raw[:6]==b'\x7fELF\x02\x01' and struct.unpack_from('<H',raw,18)[0]==183
+        offset,=struct.unpack_from('<Q',raw,32)
+        stride,count=struct.unpack_from('<HH',raw,54)
+        loads=[struct.unpack_from('<II6Q',raw,offset+i*stride) for i in range(count)]
+        loads=[l for l in loads if l[0]==1]
+        alignment[min(l[-1] for l in loads)]+=1
+        if any(l[-1]<16384 or (l[2]-l[3])%16384 for l in loads): small.append(Path(n).name)
+    print('ARM64 ELF minimum PT_LOAD alignments',dict(alignment),'16 KiB incompatible',len(small),sorted(small)[:6])
     diff=[n for n in names if a.read(n)!=b.read(n)]
     assert set(diff)=={"lib/arm64-v8a/libmain.so","lib/arm64-v8a/librexgpu-xenos.so","lib/arm64-v8a/librexruntime.so"}
     print(len(names),'native libs, only changed',diff)
@@ -45,4 +61,4 @@ print("Main exports match",len(symbols(main,True)))
 cproviders=set().union(*(symbols(p,True) for p in [lib/'libc++_shared.so']+[api/f for f in ['liblog.so','libm.so','libdl.so','libc.so','libandroid.so','libEGL.so','libGLESv3.so']]))
 assert not symbols(canvas,False)-cproviders,symbols(canvas,False)-cproviders
 print('All Canvas strong imports resolved',len(symbols(canvas,False)))
-assert {b'Java_net_dojutsu_harmony_NativeCanvas_'+name for name in [b'open',b'close',b'present']}<=symbols(canvas,True)
+assert {b'Java_net_dojutsu_harmony_NativeCanvas_'+name for name in [b'open',b'close',b'present',b'trimCache',b'changeWindow',b'scene']}<=symbols(canvas,True)

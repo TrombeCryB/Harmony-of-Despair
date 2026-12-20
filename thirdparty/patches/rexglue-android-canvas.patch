@@ -20,7 +20,7 @@ index d715d6b..ee8e6e4 100644
  
    std::queue<std::function<void()>> pending_fns_;
 diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index 1937fd6..90cbb65 100644
+index 1937fd6..26f14ed 100644
 --- a/include/rex/input/sdl/sdl_input_driver.h
 +++ b/include/rex/input/sdl/sdl_input_driver.h
 @@ -10,6 +10,7 @@
@@ -31,16 +31,28 @@ index 1937fd6..90cbb65 100644
  
  #include <atomic>
  #include <mutex>
-@@ -70,6 +71,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -70,6 +71,11 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
      DeviceId id;
      // Per pad rather than per guest user, so it survives reassignment.
      KeystrokeState keystroke;
 +#ifdef __ANDROID__
 +    rex::hod::Buttons latch;
++    bool physical = false;
++    uint64_t down_ns[4]{};
 +#endif
    };
  
    // WindowListener
+@@ -108,6 +114,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   std::mutex controllers_mutex_;
+   std::mutex event_queue_mutex_;
+   std::vector<SDL_Event> pending_events_;
++#ifdef __ANDROID__
++  std::vector<SDL_Event> draining_;
++#endif
+   // Never rewound, so a handle held past a disconnect resolves to nothing.
+   uint64_t next_device_id_ = 1;
+ };
 diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
 index a302000..3c39945 100644
 --- a/include/rex/ui/surface.h
@@ -688,20 +700,22 @@ index e6be92b..189d3ae 100644
    // live one is still holding. Lowest free rather than a growing counter,
    // because a reconnected pad arrives as a new device and would otherwise walk
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index a8acf72..e3ed9c7 100644
+index a8acf72..b787637 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
-@@ -10,6 +10,9 @@
+@@ -10,6 +10,11 @@
   */
  
  #include <array>
 +#ifdef __ANDROID__
++#include <SDL3/SDL_timer.h>
 +void HodSampleTouch(uint16_t rising);
++void HodSamplePad(uint64_t stamp);
 +#endif
  #include <filesystem>
  
  #include <rex/assert.h>
-@@ -199,7 +202,13 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -199,7 +204,13 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
    auto is_active = this->is_active();
  
    if (is_active) {
@@ -715,7 +729,7 @@ index a8acf72..e3ed9c7 100644
    }
  
    auto guard = DrainAndLock();
-@@ -209,6 +218,12 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -209,6 +220,20 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
  
@@ -723,12 +737,20 @@ index a8acf72..e3ed9c7 100644
 +  const auto previous = controller->latch.reported;
 +  const auto buttons = controller->latch.sample(controller->state.gamepad.buttons, is_active);
 +  controller->state_changed |= previous != buttons;
-+  if (buttons & ~previous & 0xF000) ::HodSampleTouch(buttons & ~previous);
++  if (controller->physical) {
++    for (int i = 0; i < 4; ++i) {
++      if (controller->down_ns[i] && (buttons & ~previous & (0x1000u << i)))
++        ::HodSamplePad(controller->down_ns[i]);
++      controller->down_ns[i] = 0;
++    }
++  } else if (buttons & ~previous & 0xF000) {
++    ::HodSampleTouch(buttons & ~previous);
++  }
 +#endif
    // Make sure packet_number is only incremented by 1, even if there have been
    // multiple updates between GetState calls. Also track `is_active` to
    // increment the packet number if it changed.
-@@ -218,6 +233,9 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -218,6 +243,9 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
      controller->state_changed = false;
    }
    std::memcpy(out_state, &controller->state, sizeof(*out_state));
@@ -738,34 +760,148 @@ index a8acf72..e3ed9c7 100644
    if (!is_active) {
      // Simulate an "untouched" controller. When we become active again the
      // pressed buttons aren't lost and will be visible again.
-@@ -425,6 +443,12 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
+@@ -424,17 +452,45 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
+   // Buffer only - no controllers_mutex_ acquisition here.
    // This breaks the lock ordering inversion between controllers_mutex_ and
    // SDL's internal joystick lock that caused deadlocks.
-   std::lock_guard<std::mutex> guard(event_queue_mutex_);
 +#ifdef __ANDROID__
 +  // Only events consumed by ProcessEventLocked. Preserve timestamps and order.
 +  if (event.type != SDL_EVENT_GAMEPAD_ADDED && event.type != SDL_EVENT_GAMEPAD_REMOVED &&
 +      event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP &&
 +      event.type != SDL_EVENT_GAMEPAD_AXIS_MOTION) return;
 +#endif
+   std::lock_guard<std::mutex> guard(event_queue_mutex_);
++#ifdef __ANDROID__
++  // Only adjacent readings of the same axis are interchangeable. Never
++  // coalesce across a button edge, device change or another axis.
++  if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && !pending_events_.empty()) {
++    auto& last = pending_events_.back();
++    if (last.type == event.type && last.gaxis.which == event.gaxis.which &&
++        last.gaxis.axis == event.gaxis.axis) {
++      last = event;
++      return;
++    }
++  }
++#endif
    pending_events_.push_back(event);
  }
  
-@@ -605,6 +629,9 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
+ std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
++#ifdef __ANDROID__
++  // Serialize consumers before swapping. Otherwise the UI and game can
++  // process release and press in reverse order. WatchEvent never takes this lock.
++  std::unique_lock<std::mutex> guard(controllers_mutex_);
++  auto& events = draining_;
++  events.clear();
++#else
+   std::vector<SDL_Event> events;
++#endif
+   {
+     std::lock_guard<std::mutex> guard(event_queue_mutex_);
+     events.swap(pending_events_);
+   }
++#ifndef __ANDROID__
+   std::unique_lock<std::mutex> guard(controllers_mutex_);
++#endif
+   for (const auto& event : events) {
+     ProcessEventLocked(event);
+   }
+@@ -483,6 +539,9 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+   // order and leaves non-XInput pads unnumbered.
+   ControllerState state = {};
+   state.sdl = controller;
++#ifdef __ANDROID__
++  state.physical = !SDL_IsJoystickVirtual(event.gdevice.which);
++#endif
+   state.id = AllocateDeviceId();
+   state.state_changed = true;  // XInput starts with packet_number = 1
+   UpdateXCapabilities(state);
+@@ -605,6 +664,13 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
    } else {
      xbuttons &= ~xbutton;
    }
 +#ifdef __ANDROID__
++  if (controller.physical && event.gbutton.down && event.gbutton.button < 4 &&
++      !(controller.state.gamepad.buttons & xbutton)) {
++    controller.down_ns[event.gbutton.button] = event.gbutton.timestamp;
++  }
 +  controller.latch.change(controller.state.gamepad.buttons, xbuttons);
 +#endif
    controller.state.gamepad.buttons = xbuttons;
    controller.state_changed = true;
  }
 diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
-index f0f819e..0b50d1a 100644
+index f0f819e..4bdc10e 100644
 --- a/src/kernel/xam/xam_ui.cpp
 +++ b/src/kernel/xam/xam_ui.cpp
-@@ -237,7 +237,11 @@ class MessageBoxDialog : public XamDialog {
+@@ -16,6 +16,10 @@
+ #include <rex/system/kernel_state.h>
+ 
+ #include <imgui.h>
++#ifdef __ANDROID__
++#include <SDL3/SDL_system.h>
++#include <jni.h>
++#endif
+ 
+ #include <algorithm>
+ 
+@@ -226,6 +230,55 @@ u32 XamIsUIActive_entry() {
+   return xeXamIsUIActive();
+ }
+ 
++#ifdef __ANDROID__
++// Called on the guest or deferred completion thread, never the Android
++// looper. -1 is explicit cancellation and -2 requests the legacy drawer.
++static int AndroidPrompt(const std::string& title, const std::string& message,
++                         const std::vector<std::string>& buttons, uint32_t focus) {
++  auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++  if (!env || env->PushLocalFrame(16) < 0) {
++    if (env) env->ExceptionClear();
++    return -2;
++  }
++  auto show = [&]() -> int {
++    auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
++    if (!activity || env->ExceptionCheck()) return -2;
++    auto cls = env->GetObjectClass(activity);
++    if (!cls) return -2;
++    auto method = env->GetMethodID(cls, "showSystemPrompt",
++        "(Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;I)I");
++    if (!method) return -2;
++    auto string = env->FindClass("java/lang/String");
++    if (!string) return -2;
++    auto labels = env->NewObjectArray(jsize(buttons.size()), string, nullptr);
++    if (!labels) return -2;
++    auto convert = [&](const std::string& text) {
++      auto data = rex::string::to_utf16(text);
++      return env->NewString(reinterpret_cast<const jchar*>(data.data()), jsize(data.size()));
++    };
++    for (jsize i = 0; i < jsize(buttons.size()); ++i) {
++      auto label = convert(buttons[i]);
++      if (!label) return -2;
++      env->SetObjectArrayElement(labels, i, label);
++      env->DeleteLocalRef(label);
++      if (env->ExceptionCheck()) return -2;
++    }
++    auto heading = convert(title);
++    if (!heading) return -2;
++    auto body = convert(message);
++    if (!body) return -2;
++    return env->CallIntMethod(activity, method, heading, body, labels, jint(focus));
++  };
++  int choice = show();
++  if (env->ExceptionCheck()) {
++    env->ExceptionClear();
++    choice = -2;
++  }
++  env->PopLocalFrame(nullptr);
++  return choice;
++}
++#endif
++
+ class MessageBoxDialog : public XamDialog {
+  public:
+   MessageBoxDialog(rex::ui::ImGuiDrawer* imgui_drawer, std::string title, std::string description,
+@@ -237,7 +290,11 @@ class MessageBoxDialog : public XamDialog {
          default_button_(default_button),
          chosen_button_(default_button) {
      if (!title_.size()) {
@@ -777,6 +913,36 @@ index f0f819e..0b50d1a 100644
      }
    }
  
+@@ -354,6 +411,29 @@ u32 XamShowMessageBoxUI_entry(u32 user_index, mapped_wstring title_ptr, mapped_w
+     };
+     const Runtime* emulator = REX_KERNEL_STATE()->emulator();
+     ui::ImGuiDrawer* imgui_drawer = emulator->imgui_drawer();
++#ifdef __ANDROID__
++    if (!buttons.empty() && buttons.size() <= 16) {
++      auto run = [=]() -> X_RESULT {
++        ++xam_dialogs_shown_;
++        int choice = AndroidPrompt(title, text_str, buttons, active_button);
++        --xam_dialogs_shown_;
++        if (choice == -2 && imgui_drawer) {
++          auto* context = REX_KERNEL_STATE()->emulator()->app_context();
++          auto* dialog = new MessageBoxDialog(imgui_drawer, title, text_str, buttons, active_button);
++          return ui::RunDialogAndWait(dialog,
++              [close](MessageBoxDialog* value, uint32_t&, uint32_t&) { return close(value); },
++              [context](auto attach) {
++                return context && context->CallInUIThreadSynchronous(attach);
++              }, xam_dialogs_shown_).result;
++        }
++        if (choice < 0 || size_t(choice) >= buttons.size()) return X_ERROR_CANCELLED;
++        *result_ptr = uint32_t(choice);
++        return X_ERROR_SUCCESS;
++      };
++      // Keep the same XN_SYS_UI broadcasts, overlap and post-completion delay.
++      return xeXamDispatchHeadless(run, overlapped.guest_address());
++    }
++#endif
+     if (imgui_drawer) {
+       result = xeXamDispatchDialog<MessageBoxDialog>(
+           new MessageBoxDialog(imgui_drawer, title, text_str, buttons, active_button), close,
 diff --git a/src/kernel/xboxkrnl/xboxkrnl_video.cpp b/src/kernel/xboxkrnl/xboxkrnl_video.cpp
 index 8567002..8cfab7d 100644
 --- a/src/kernel/xboxkrnl/xboxkrnl_video.cpp
@@ -1310,10 +1476,10 @@ index 0000000..96ee8bb
 +}  // namespace rex::graphics::hod
 diff --git a/src/system/hod_android.cpp b/src/system/hod_android.cpp
 new file mode 100644
-index 0000000..1207b5a
+index 0000000..c100129
 --- /dev/null
 +++ b/src/system/hod_android.cpp
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,189 @@
 +#include <jni.h>
 +#include <android/log.h>
 +#include <sys/system_properties.h>
@@ -1492,6 +1658,16 @@ index 0000000..1207b5a
 +    const auto elapsed = now_ns() / 1000 - stamp * 1000;
 +    __android_log_print(ANDROID_LOG_INFO,"HoDInput","touch_to_poll_us=%lld",(long long)elapsed);
 +  }
++}
++
++#include <SDL3/SDL_timer.h>
++// SDL timestamps start at SDL initialization, unlike MotionEvent uptime.
++void HodSamplePad(uint64_t stamp) {
++  if (!timing_enabled() || !stamp) return;
++  const auto now = SDL_GetTicksNS();
++  if (now >= stamp)
++    __android_log_print(ANDROID_LOG_INFO, "HoDInput", "pad_to_poll_us=%llu",
++                        (unsigned long long)((now - stamp) / 1000));
 +}
 diff --git a/tests/hod_clock_test.cpp b/tests/hod_clock_test.cpp
 new file mode 100644

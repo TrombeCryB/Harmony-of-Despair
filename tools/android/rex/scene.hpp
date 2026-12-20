@@ -15,6 +15,8 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+
+#include "decode_queue.hpp"
 namespace atlas {
 #include "port_sprites.inc"
 }
@@ -60,11 +62,13 @@ struct Texture {
   int w, h;
   u64 id;
   std::vector<u32> pixels;
-  std::vector<uint16_t> packed;
+  std::unique_ptr<uint16_t[]> packed;
+  std::future<void> decoded;
   std::vector<uint8_t> coverage;
   bool font = false;
   size_t bytes() const {
-    return pixels.size() * 4 + packed.size() * 2 + coverage.size();
+    return pixels.size() * 4 + (packed ? size_t(w) * h * 2 : 0) +
+           coverage.size();
   }
 };
 struct Batch {
@@ -76,6 +80,7 @@ struct Batch {
   bool flash;
   unsigned target = 0, sampled = 0;
   unsigned faces = 0;
+  std::array<float, 4> floorColor{};
 };
 // Each page resolve has its own guest address. Keep the original commands
 // alive until the guest overwrites that address. The GL thread may skip
@@ -117,6 +122,8 @@ int wakeFd = -1;
 std::atomic<bool> routed{false};
 std::atomic<int> sceneMode{0};
 std::atomic<unsigned> generation{1};
+std::atomic<bool> trimRequested{false};
+std::atomic<unsigned> retired{0};
 
 // Tiled guest addresses in units of complete pixels or BC blocks.
 inline unsigned tiled(unsigned x, unsigned y, unsigned pitch, unsigned log) {
@@ -201,6 +208,24 @@ struct Stream {
     unsigned last = 0;
   };
   std::array<PageSlot, kPages> slots{};
+  unsigned pageHit = 0, pageTotal = 0;
+  bool unchanged(const Page& old) const {
+    unsigned n = 0;
+    for (unsigned i = frame.resolved; i < frame.batches.size(); ++i) {
+      const auto& b = frame.batches[i];
+      if (b.target || b.page || b.sampled || !b.count) continue;
+      if (n >= old.batches.size()) return false;
+      const auto& a = old.batches[n++];
+      if (a.count != b.count || a.texture != b.texture || a.blend != b.blend ||
+          a.l != b.l || a.t != b.t || a.r != b.r || a.b != b.b ||
+          a.smooth != b.smooth || a.flash != b.flash || a.faces != b.faces ||
+          a.floorColor != b.floorColor ||
+          memcmp(old.vertices.data() + a.first, frame.vertices.data() + b.first,
+                 b.count * sizeof(atlas::Vertex)))
+        return false;
+    }
+    return n == old.batches.size();
+  }
   void resolvePage(u32 address) {
     if (!address || frame.failed) return;
     auto* slot = &slots.front();
@@ -210,6 +235,14 @@ struct Stream {
         break;
       }
       if (!item.address || item.last < slot->last) slot = &item;
+    }
+    ++pageTotal;
+    if (slot->address == address && slot->content &&
+        unchanged(*slot->content)) {
+      ++pageHit;
+      slot->last = serial;
+      frame.resolved = frame.batches.size();
+      return;
     }
     auto page = std::make_shared<Page>();
     for (unsigned i = frame.resolved; i < frame.batches.size(); ++i) {
@@ -247,6 +280,77 @@ struct Stream {
     bytes = 0;
     frame.clear();
     epoch = generation.load();
+  }
+  static void decodeBlocks(const Source& src, const uint8_t* data, Texture* tex,
+                           float glyph, bool mask) {
+    for (unsigned y = 0; y < src.h; y += 4)
+      for (unsigned x = 0; x < src.w; x += 4) {
+        const auto* p = data + src.offset(x / 4, y / 4);
+        unsigned char block[16]{};
+        for (unsigned k = 0; k < (1u << src.log); ++k) block[k] = p[k ^ 1];
+        unsigned char* c = block + (src.fmt == 18 ? 0 : 8);
+        u32 a = c[0] + 256u * c[1], b = c[2] + 256u * c[3];
+        u32 colors[4] = {bcColor(a), bcColor(b)};
+        if (a > b || src.fmt != 18) {
+          colors[2] = mixColor(colors[0], colors[1], 2, 1);
+          colors[3] = mixColor(colors[0], colors[1], 1, 2);
+        } else
+          colors[2] = mixColor(colors[0], colors[1], 1, 1);
+        u64 alphas = 0;
+        memcpy(&alphas, block, 8);
+        for (unsigned i = 0; i < 16; i++) {
+          if (x + (i & 3) >= src.w || y + (i >> 2) >= src.h) continue;
+          u32 color = colors[(c[4 + i / 4] >> ((i & 3) * 2)) & 3];
+          if (src.fmt == 19)
+            color =
+                (color & 0xffffff) | u32(((alphas >> (4 * i)) & 15) * 17 << 24);
+          if (src.fmt == 20) {
+            unsigned j = (alphas >> (16 + 3 * i)) & 7, a0 = block[0],
+                     a1 = block[1];
+            unsigned alpha = j < 2     ? block[j]
+                             : a0 > a1 ? ((8 - j) * a0 + (j - 1) * a1) / 7
+                             : j < 6   ? ((6 - j) * a0 + (j - 1) * a1) / 5
+                             : j == 6  ? 0
+                                       : 255;
+            color = (color & 0xffffff) | (alpha << 24);
+          }
+          if (mask) {
+            tex->coverage[(y + i / 4) * src.w + x + i % 4] = color & 255;
+            continue;
+          }
+          if (glyph > 0)
+            color = (color & 0xffffff) |
+                    (u32(std::min(255.f, (color & 255) * glyph)) << 24);
+          tex->pixels[(y + i / 4) * src.w + x + i % 4] = color;
+        }
+      }
+  }
+  DecodeQueue queue;
+  unsigned asyncCount = 0, splitCount = 0, evicted = 0, hits = 0, miss = 0;
+  static constexpr size_t MiB = 1024 * 1024;
+  // Evict only enough cold entries to restore headroom. Never discard
+  // current-frame data or a page snapshot still destined for the GL thread.
+  void reclaim(size_t target, bool trim = false) {
+    std::vector<std::pair<unsigned, u64>> candidates;
+    for (const auto& [key, item] : cache) {
+      const unsigned age = serial - item.last;
+      if (!age || (trim && age <= 1)) continue;
+      if (trim || age > (item.data->font ? 36000u : 90u) || bytes > target)
+        candidates.emplace_back(age, key);
+    }
+    std::sort(candidates.rbegin(), candidates.rend());
+    bool changed = false;
+    for (auto [age, key] : candidates) {
+      auto it = cache.find(key);
+      if (!trim && bytes <= target &&
+          age <= (it->second.data->font ? 36000u : 90u))
+        continue;
+      bytes -= it->second.data->bytes();
+      cache.erase(it);
+      ++evicted;
+      changed = true;
+    }
+    if (changed) ++retired;
   }
   std::shared_ptr<Texture> decode(const u32* t, const uint8_t* base,
                                   u32 palAddr, unsigned palShift, float glyph,
@@ -294,7 +398,9 @@ struct Stream {
     auto fingerprint = [&](u64 k, u32 x) { return (k ^ x) * 1099511628211ull; };
     u64 key = fingerprint(
         fingerprint(fingerprint(1469598103934665603ull, t[0]), t[1]), t[2]);
-    key = fingerprint(fingerprint(key, t[3]), t[5]);
+    // Filter/wrap are draw state. Only swizzle and packed mip placement
+    // contribute to decoded pixels, regardless of which sampler sees them.
+    key = fingerprint(fingerprint(key, src.swiz), t[5] & 2048u);
     key = fingerprint(fingerprint(key, palAddr), palShift);
     key = fingerprint(key, std::bit_cast<u32>(glyph));
     if (src.bc) {
@@ -323,6 +429,7 @@ struct Stream {
     }
     auto it = cache.find(key);
     if (it != cache.end()) {
+      ++hits;
       it->second.last = serial;
       return it->second.data;
     }
@@ -331,18 +438,16 @@ struct Stream {
                         (mask           ? 1
                          : src.fmt == 3 ? 2
                                         : 4);
-    if (bytes + cost > 256u * 1024 * 1024) {
-      // Cold chapter loading may touch several full maps in a single swap.
-      // Reclaim the previous scene before declaring this draw unsupported.
-      for (auto i = cache.begin(); i != cache.end();) {
-        if (serial - i->second.last > 1) {
-          bytes -= i->second.data->bytes();
-          i = cache.erase(i);
-        } else
-          ++i;
-      }
+    ++miss;
+    if (cost > 128 * MiB) return {};
+    if (bytes + cost > 256 * MiB) reclaim(240 * MiB - cost);
+    if (bytes + cost > 300 * MiB) {
+      if (diagnostics())
+        __android_log_print(5, "HoDScene",
+                            "texture pressure kb=%zu request=%zu", bytes / 1024,
+                            cost / 1024);
+      return {};
     }
-    if (bytes + cost > 300u * 1024 * 1024) return {};
     auto tex = std::make_shared<Texture>();
     tex->w = src.w;
     tex->h = src.h;
@@ -351,67 +456,62 @@ struct Stream {
     if (mask)
       tex->coverage.resize(src.w * src.h);
     else if (src.fmt == 3)
-      tex->packed.resize(src.w * src.h);
+      tex->packed = std::make_unique_for_overwrite<uint16_t[]>(src.w * src.h);
     else
       tex->pixels.resize(src.w * src.h);
     if (src.bc) {
-      for (unsigned y = 0; y < src.h; y += 4)
-        for (unsigned x = 0; x < src.w; x += 4) {
-          const auto* p = data + src.offset(x / 4, y / 4);
-          unsigned char block[16]{};
-          for (unsigned k = 0; k < (1u << src.log); ++k) block[k] = p[k ^ 1];
-          unsigned char* c = block + (src.fmt == 18 ? 0 : 8);
-          u32 a = c[0] + 256u * c[1], b = c[2] + 256u * c[3];
-          u32 colors[4] = {bcColor(a), bcColor(b)};
-          if (a > b || src.fmt != 18) {
-            colors[2] = mixColor(colors[0], colors[1], 2, 1);
-            colors[3] = mixColor(colors[0], colors[1], 1, 2);
-          } else
-            colors[2] = mixColor(colors[0], colors[1], 1, 1);
-          u64 alphas = 0;
-          memcpy(&alphas, block, 8);
-          for (unsigned i = 0; i < 16; i++) {
-            if (x + (i & 3) >= src.w || y + (i >> 2) >= src.h) continue;
-            u32 color = colors[(c[4 + i / 4] >> ((i & 3) * 2)) & 3];
-            if (src.fmt == 19)
-              color = (color & 0xffffff) |
-                      u32(((alphas >> (4 * i)) & 15) * 17 << 24);
-            if (src.fmt == 20) {
-              unsigned j = (alphas >> (16 + 3 * i)) & 7, a0 = block[0],
-                       a1 = block[1];
-              unsigned alpha = j < 2     ? block[j]
-                               : a0 > a1 ? ((8 - j) * a0 + (j - 1) * a1) / 7
-                               : j < 6   ? ((6 - j) * a0 + (j - 1) * a1) / 5
-                               : j == 6  ? 0
-                                         : 255;
-              color = (color & 0xffffff) | (alpha << 24);
-            }
-            if (mask) {
-              tex->coverage[(y + i / 4) * src.w + x + i % 4] = color & 255;
-              continue;
-            }
-            if (glyph > 0)
-              color = (color & 0xffffff) |
-                      (u32(std::min(255.f, (color & 255) * glyph)) << 24);
-            tex->pixels[(y + i / 4) * src.w + x + i % 4] = color;
+      // Bound staging to 4 MiB/job. Copy only complete touched blocks, not
+      // the entire 4096x4096 atlas. The GL thread fences on first use only.
+      const unsigned cols = (src.w + 3) / 4, rows = (src.h + 3) / 4;
+      const size_t size = size_t(cols) * rows << src.log;
+      if (cost >= 65536 && size <= 4194304) {
+        auto blocks = std::make_unique_for_overwrite<uint8_t[]>(size);
+        for (unsigned y = 0; y < rows; ++y)
+          for (unsigned x = 0; x < cols; ++x)
+            memcpy(blocks.get() + ((y * cols + x) << src.log),
+                   data + src.offset(x, y), 1u << src.log);
+        auto linear = src;
+        linear.pitch = cols;
+        linear.tile = false;
+        linear.xo = linear.yo = 0;
+        tex->decoded = queue.post(
+            [linear, blocks = std::move(blocks), tex, glyph, mask]() {
+              decodeBlocks(linear, blocks.get(), tex.get(), glyph, mask);
+            });
+      }
+      if (tex->decoded.valid())
+        ++asyncCount;
+      else
+        decodeBlocks(src, data, tex.get(), glyph, mask);
+    } else if (src.fmt == 3) {
+      // Huge tiled maps: parallelize directly from guest RAM without
+      // allocating a second 40+ MiB staging image. Fence inside this draw.
+      auto rows = [&](unsigned start, unsigned end) noexcept {
+        // An Xenos tiled 16-bit row is contiguous within every group of
+        // eight aligned texels. Swap bytes and rotate A1RGB5 to RGB5A1.
+        for (unsigned y = start; y < end; ++y) {
+          auto* out = tex->packed.get() + y * src.w;
+          unsigned x = 0;
+          for (; x + 8 <= src.w; x += 8) {
+            const auto be = vld1q_u8(data + src.offset(x, y));
+            const auto rgb = vreinterpretq_u16_u8(vrev16q_u8(be));
+            vst1q_u16(out + x, vsriq_n_u16(vshlq_n_u16(rgb, 1), rgb, 15));
+          }
+          for (; x < src.w; ++x) {
+            auto* p = data + src.offset(x, y);
+            unsigned v = unsigned(p[0]) * 256 + p[1];
+            out[x] = uint16_t((v << 1) | (v >> 15));
           }
         }
-    } else if (src.fmt == 3) {
-      // An Xenos tiled 16-bit row is contiguous within every group of
-      // eight aligned texels. Swap bytes and rotate A1RGB5 to RGB5A1.
-      for (unsigned y = 0; y < src.h; ++y) {
-        auto* out = tex->packed.data() + y * src.w;
-        unsigned x = 0;
-        for (; x + 8 <= src.w; x += 8) {
-          const auto be = vld1q_u8(data + src.offset(x, y));
-          const auto rgb = vreinterpretq_u16_u8(vrev16q_u8(be));
-          vst1q_u16(out + x, vsriq_n_u16(vshlq_n_u16(rgb, 1), rgb, 15));
-        }
-        for (; x < src.w; ++x) {
-          auto* p = data + src.offset(x, y);
-          unsigned v = unsigned(p[0]) * 256 + p[1];
-          out[x] = uint16_t((v << 1) | (v >> 15));
-        }
+      };
+      std::future<void> work;
+      const unsigned half = (src.h / 2) & ~31u;
+      if (cost >= 1048576 && half)
+        work = queue.post([&] { rows(half, src.h); });
+      rows(0, work.valid() ? half : src.h);
+      if (work.valid()) {
+        work.get();
+        ++splitCount;
       }
     } else {
       for (unsigned y = 0; y < src.h; ++y)
@@ -554,23 +654,20 @@ struct Stream {
                               "ui=%u tex=%zu kb=%zu",
                               serial, fastFrames, holds, maps, passes, code,
                               cache.size(), bytes / 1024);
+          __android_log_print(
+              4, "HoDCache",
+              "hit=%u miss=%u async=%u split=%u evict=%u pages=%u/%u", hits,
+              miss, asyncCount, splitCount, evicted, pageHit, pageTotal);
+          hits = miss = asyncCount = splitCount = evicted = pageHit =
+              pageTotal = 0;
           fastFrames = holds = 0;
         }
         maps = passes = 0;
         bypass = false;
-        if (serial % 120 == 0 || bytes > 256 * 1024 * 1024) {
-          for (auto i = cache.begin(); i != cache.end();) {
-            // Keep frequently reused fonts live between pickups. A 4096²
-            // atlas costs 16 MiB as coverage, instead of 64 MiB of RGBA.
-            if (serial - i->second.last >
-                    (i->second.data->font ? 36000u : 90u) ||
-                (bytes > 256 * 1024 * 1024 && serial - i->second.last > 1)) {
-              bytes -= i->second.data->bytes();
-              i = cache.erase(i);
-            } else
-              ++i;
-          }
-        }
+        if (trimRequested.exchange(false))
+          reclaim(0, true);
+        else if (serial % 120 == 0 || bytes > 256 * MiB)
+          reclaim(240 * MiB);
       }
       frame.clear();
       return skip;
@@ -598,6 +695,7 @@ struct Stream {
       bypass = true;
       return true;
     }
+    if (frame.failed) return false;
     ++frame.total;
     if (vs == kFence && !ps && count == 1 && r[0x2104] == 0 && r[0x2200] == 0) {
       // Preserve queries and any command-processor side effects.
@@ -635,7 +733,14 @@ struct Stream {
     bool fade = vs == kText && ps == kFade && f32(r[0x405c]) == 1 &&
                 f32(r[0x405d]) == 1 && f32(r[0x405e]) == 1 &&
                 f32(r[0x405f]) == 1;
-    bool text = vs == kText && (ps == kFont || fade);
+    bool text = vs == kText && (ps == kFont || ps == kFade);
+    std::array<float, 4> floorColor{};
+    if (text && ps == kFade && !fade) {
+      for (unsigned i = 0; i < 4; ++i) {
+        floorColor[i] = f32(r[0x405c + i]);
+        if (!std::isfinite(floorColor[i])) return bad(14);
+      }
+    }
     const bool flash = ps == kFlash;
     const bool indexed = ps == kPalette || flash;
     if (!(text || (vs == kSprite && (ps == kTint || indexed || ps == kGlyph)) ||
@@ -753,7 +858,7 @@ struct Stream {
         if (p >= 0 && p <= 1) shift = unsigned(std::round(p * 4096));
       }
       data = decode(tex, base, palAddr, shift,
-                    text           ? -1
+                    ps == kFont    ? -1
                     : ps == kGlyph ? f32(r[0x4400 + 12])
                                    : 0,
                     vv, count);
@@ -826,16 +931,17 @@ struct Stream {
     if (frame.batches.size() > frame.resolved) {
       auto& prev = frame.batches.back();
       if (!prev.target && prev.sampled == sampled && prev.flash == flash &&
-          prev.page == page && prev.faces == faces && prev.texture == data &&
-          prev.blend == blend && prev.smooth == smooth && prev.l == l &&
-          prev.t == t && prev.r == rr && prev.b == b) {
+          prev.floorColor == floorColor && prev.page == page &&
+          prev.faces == faces && prev.texture == data && prev.blend == blend &&
+          prev.smooth == smooth && prev.l == l && prev.t == t && prev.r == rr &&
+          prev.b == b) {
         prev.count += n;
         ++frame.converted;
         return bypass;
       }
     }
     frame.batches.push_back({data, first, n, blend, l, t, rr, b, smooth, page,
-                             flash, 0, sampled, faces});
+                             flash, 0, sampled, faces, floorColor});
     ++frame.converted;
     return bypass;
   }
@@ -898,9 +1004,7 @@ struct SceneGL {
         glClearColor(0, 0, 0, 0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
       }
-      glBindTexture(GL_TEXTURE_2D, upload(batch.texture));
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      bind(upload(batch.texture), true);
       glDrawArrays(GL_TRIANGLES, batch.first, batch.count);
     }
     glDisable(GL_CULL_FACE);
@@ -913,11 +1017,52 @@ struct SceneGL {
                            scene, 0);
     glViewport(0, 0, width, height);
   }
-  GLint flashUniform = -1;
+  GLint flashUniform = -1, floorUniform = -1;
+  GLuint samplers[2]{};
+  unsigned lastRetired = 0;
+  int filter = -1, blendMode = -1, lastFaces = -1;
+  std::array<float, 4> floorColor{};
+  std::array<int, 4> clip{};
+  GLuint boundTexture = 0;
+  bool hasClip = false;
+  unsigned draws = 0, updates = 0;
+  void resetBatchState() {
+    filter = blendMode = lastFaces = -1;
+    boundTexture = 0;
+    hasClip = false;
+    if (floorColor != std::array<float, 4>{}) {
+      floorColor = {};
+      glUniform4fv(floorUniform, 1, floorColor.data());
+    }
+  }
+  void bind(GLuint name, bool smooth) {
+    if (filter != int(smooth)) {
+      filter = int(smooth);
+      glBindSampler(0, samplers[filter]);
+      ++updates;
+    }
+    if (boundTexture != name) {
+      boundTexture = name;
+      glBindTexture(GL_TEXTURE_2D, name);
+      ++updates;
+    }
+  }
   int width = 0, height = 0;
   std::array<u32, 256> previous{};
+  bool initialized = false, identity = false;
+  int offsetX = 0, offsetY = 0;
   void target(int w, int h) {
     if (!fbo) {
+      glGenSamplers(2, samplers);
+      for (int i = 0; i < 2; ++i) {
+        glSamplerParameteri(samplers[i], GL_TEXTURE_MIN_FILTER,
+                            i ? GL_LINEAR : GL_NEAREST);
+        glSamplerParameteri(samplers[i], GL_TEXTURE_MAG_FILTER,
+                            i ? GL_LINEAR : GL_NEAREST);
+        glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glSamplerParameteri(samplers[i], GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      }
+      floorUniform = glGetUniformLocation(renderer.program, "floorColor");
       flashUniform = glGetUniformLocation(renderer.program, "flash");
       const GLuint vs = renderer.compile(GL_VERTEX_SHADER, R"(#version 300 es
 out highp vec2 uv;
@@ -955,7 +1100,9 @@ void main(){
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       glGenTextures(1, &scene);
     }
-    if (previous != image.gamma) {
+    if (!initialized || previous != image.gamma) {
+      initialized = true;
+      identity = true;
       std::array<u32, 256> lut{};
       for (unsigned i = 0; i < lut.size(); ++i) {
         auto entry = image.gamma[i];
@@ -963,6 +1110,7 @@ void main(){
           return (((entry >> n) & 1023u) * 255 + 511) / 1023;
         };
         lut[i] = rgba(channel(20), channel(10), channel(0), 255);
+        identity &= lut[i] == rgba(i, i, i, 255);
       }
       glBindTexture(GL_TEXTURE_2D, curve);
       glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 256, 1, GL_RGBA, GL_UNSIGNED_BYTE,
@@ -985,7 +1133,36 @@ void main(){
     }
   }
   Frame image;
+  // Only called on the GL looper. CPU snapshots are still authoritative,
+  // including pages referenced by the next frame after resume.
+  void trim() {
+    for (auto& sheet : sheets) {
+      if (sheet.name) glDeleteTextures(1, &sheet.name);
+      sheet = {};
+    }
+    if (depth) {
+      glDeleteRenderbuffers(1, &depth);
+      glDeleteTextures(2, models);
+      depth = models[0] = models[1] = 0;
+    }
+    for (auto i = textures.begin(); i != textures.end();) {
+      auto owner = i->second.owner.lock();
+      bool visible =
+          owner &&
+          std::any_of(image.batches.begin(), image.batches.end(),
+                      [&](const Batch& b) { return b.texture == owner; });
+      if (!visible) {
+        glDeleteTextures(1, &i->second.name);
+        i = textures.erase(i);
+      } else
+        ++i;
+    }
+    if (diagnostics())
+      __android_log_print(4, "HoDCanvas", "trimmed GL cache, retained=%zu",
+                          textures.size());
+  }
   ~SceneGL() {
+    glDeleteSamplers(2, samplers);
     for (auto& [id, slot] : textures) glDeleteTextures(1, &slot.name);
     if (depth) glDeleteRenderbuffers(1, &depth);
     glDeleteTextures(2, models);
@@ -1003,9 +1180,11 @@ void main(){
       if (i != textures.end() && i->second.owner.lock() == t)
         return i->second.name;
     }
+    if (t && t->decoded.valid()) t->decoded.get();
     GLuint name;
     glGenTextures(1, &name);
     glBindTexture(GL_TEXTURE_2D, name);
+    boundTexture = name;
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     u32 solid = ~0u;
@@ -1018,10 +1197,10 @@ void main(){
            {GL_TEXTURE_SWIZZLE_R, GL_TEXTURE_SWIZZLE_G, GL_TEXTURE_SWIZZLE_B})
         glTexParameteri(GL_TEXTURE_2D, param, GL_ONE);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_A, GL_RED);
-    } else if (t && !t->packed.empty()) {
+    } else if (t && t->packed) {
       glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5_A1, t->w, t->h, 0, GL_RGBA,
-                   GL_UNSIGNED_SHORT_5_5_5_1, t->packed.data());
+                   GL_UNSIGNED_SHORT_5_5_5_1, t->packed.get());
       glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     } else
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, t ? t->w : 1, t ? t->h : 1, 0,
@@ -1036,14 +1215,23 @@ void main(){
   void drawBatch(const Batch& batch, int sw, int sh) {
     // A turning sheet has front and back geometry. The two faces often
     // reference different textures even when they occupy the same pixels.
-    if (batch.faces & 3u) {
-      glEnable(GL_CULL_FACE);
-      glFrontFace(batch.faces & 4u ? GL_CW : GL_CCW);
-      glCullFace((batch.faces & 3) == 3 ? GL_FRONT_AND_BACK
-                 : (batch.faces & 1)    ? GL_FRONT
-                                        : GL_BACK);
-    } else {
-      glDisable(GL_CULL_FACE);
+    ++draws;
+    if (lastFaces != int(batch.faces)) {
+      ++updates;
+      lastFaces = int(batch.faces);
+      if (batch.faces & 3u) {
+        glEnable(GL_CULL_FACE);
+        glFrontFace(batch.faces & 4u ? GL_CW : GL_CCW);
+        glCullFace((batch.faces & 3) == 3 ? GL_FRONT_AND_BACK
+                   : (batch.faces & 1)    ? GL_FRONT
+                                          : GL_BACK);
+      } else {
+        glDisable(GL_CULL_FACE);
+      }
+    }
+    if (floorColor != batch.floorColor) {
+      floorColor = batch.floorColor;
+      glUniform4fv(floorUniform, 1, floorColor.data());
     }
     if (flashing != batch.flash) {
       flashing = batch.flash;
@@ -1052,18 +1240,25 @@ void main(){
     auto name = batch.page      ? sheets[batch.page - 1].name
                 : batch.sampled ? models[batch.sampled - 1]
                                 : upload(batch.texture);
-    glBindTexture(GL_TEXTURE_2D, name);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                    batch.smooth ? GL_LINEAR : GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                    batch.smooth ? GL_LINEAR : GL_NEAREST);
-    glBlendFuncSeparate(
-        GL_SRC_ALPHA,
-        (batch.blend & 0x1f00) == 0x100 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA,
-        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-    glScissor(batch.l * sw / 1920, (1080 - batch.b) * sh / 1080,
-              std::max(0, (batch.r - batch.l) * sw / 1920),
-              std::max(0, (batch.b - batch.t) * sh / 1080));
+    bind(name, batch.smooth);
+    int additive = (batch.blend & 0x1f00) == 0x100;
+    if (blendMode != additive) {
+      blendMode = additive;
+      ++updates;
+      glBlendFuncSeparate(GL_SRC_ALPHA,
+                          additive ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA, GL_ONE,
+                          GL_ONE_MINUS_SRC_ALPHA);
+    }
+    std::array<int, 4> rect{batch.l, batch.t, batch.r, batch.b};
+    if (!hasClip || clip != rect) {
+      hasClip = true;
+      clip = rect;
+      ++updates;
+      glScissor(offsetX + batch.l * sw / 1920,
+                offsetY + (1080 - batch.b) * sh / 1080,
+                std::max(0, (batch.r - batch.l) * sw / 1920),
+                std::max(0, (batch.b - batch.t) * sh / 1080));
+    }
     renderer.bound = name;
     glDrawArrays(GL_TRIANGLES, batch.first, batch.count);
   }
@@ -1092,6 +1287,7 @@ void main(){
       glBufferData(GL_ARRAY_BUFFER,
                    content->vertices.size() * sizeof(atlas::Vertex),
                    content->vertices.data(), GL_STREAM_DRAW);
+      resetBatchState();
       for (const auto& batch : content->batches) drawBatch(batch, 1920, 1080);
       sheet.source = content;
     }
@@ -1108,7 +1304,9 @@ void main(){
       pending.serial = 0;
     }
     if (image.batches.empty() || image.failed) return false;
-    if (image.serial % 60 == 0) {
+    const auto revision = retired.load();
+    if (lastRetired != revision || image.serial % 60 == 0) {
+      lastRetired = revision;
       for (auto i = textures.begin(); i != textures.end();) {
         if (i->second.owner.expired()) {
           glDeleteTextures(1, &i->second.name);
@@ -1125,7 +1323,16 @@ void main(){
     glEnable(GL_BLEND);
     flashing = false;
     glUniform1i(flashUniform, 0);
+    offsetX = offsetY = 0;
     if (image.readingPages) paintPages();
+    // A byte-exact identity curve needs neither a second full-screen draw
+    // nor a render-target store and reload on tile-based GPUs.
+    const bool direct = identity && !image.targets[0];
+    if (direct) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      offsetX = (w - sw) / 2;
+      offsetY = (h - sh) / 2;
+    }
     glUniform1i(flashUniform, 0);
     flashing = false;
     glDisable(GL_CULL_FACE);
@@ -1135,18 +1342,26 @@ void main(){
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     glEnable(GL_BLEND);
-    int x = 0, y = 0;
-    renderer.viewport(x, y, sw, sh, 1920, 1080);
+    renderer.viewport(offsetX, offsetY, sw, sh, 1920, 1080);
     glEnable(GL_SCISSOR_TEST);
-    glBufferData(GL_ARRAY_BUFFER, image.vertices.size() * sizeof(atlas::Vertex),
-                 image.vertices.data(), GL_STREAM_DRAW);
+    const auto start = image.readingPages ? image.resolved : 0;
+    unsigned base = 0;
+    if (start && !image.targets[0] && start < image.batches.size()) {
+      base = image.batches[start].first;
+      for (unsigned i = start; i < image.batches.size(); ++i)
+        image.batches[i].first -= base;
+    }
+    glBufferData(GL_ARRAY_BUFFER,
+                 (image.vertices.size() - base) * sizeof(atlas::Vertex),
+                 base ? image.vertices.data() + base : image.vertices.data(),
+                 GL_STREAM_DRAW);
     // Battle captions share the book blend state but are not re-sampled.
     if (image.book && !image.readingPages)
       std::stable_partition(
           image.batches.begin(), image.batches.end(),
           [](const Batch& batch) { return batch.blend != 0x1610706; });
+    resetBatchState();
     renderModels();
-    const auto start = image.readingPages ? image.resolved : 0;
     for (unsigned i = start; i < image.batches.size(); ++i) {
       auto& batch = image.batches[i];
       if (!batch.target) drawBatch(batch, sw, sh);
@@ -1156,6 +1371,13 @@ void main(){
     glDisable(GL_SCISSOR_TEST);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
+    glBindSampler(0, 0);
+    if (diagnostics() && image.serial % 120 == 0) {
+      __android_log_print(4, "HoDGL", "draws=%u state_changes=%u direct=%d",
+                          draws, updates, int(direct));
+      draws = updates = 0;
+    }
+    if (direct) return true;
     glUseProgram(post);
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, curve);

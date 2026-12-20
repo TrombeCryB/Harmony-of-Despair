@@ -19,6 +19,9 @@ final class FramePacing implements Choreographer.FrameCallback {
         else if (visible) start();
         nativePauseClock(value && !online);
     }
+    void trim() {
+        if (canvas != null) canvas.trim();
+    }
     void close() {
         closed = true;
         stop();
@@ -88,7 +91,8 @@ final class FramePacing implements Choreographer.FrameCallback {
                     clock.start();
                     if (Build.VERSION.SDK_INT >= 30) {
                         try {
-                            h.getSurface().setFrameRate(panel, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+                            // The content is always 60 Hz, including on a 120 Hz panel.
+                            h.getSurface().setFrameRate(60f, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
                         } catch (IllegalStateException | IllegalArgumentException e) {
                             Log.w("HarmonyFrame", "Surface rate unavailable", e);
                         }
