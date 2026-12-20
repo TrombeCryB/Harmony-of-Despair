@@ -35,6 +35,19 @@ import java.nio.charset.StandardCharsets;
  * size from the engine's online-status snapshot.
  */
 public class HarmonyActivity extends SDLActivity {
+    private static java.lang.ref.WeakReference<HarmonyActivity> game =
+            new java.lang.ref.WeakReference<>(null);
+    private FramePacing pacing;
+    static boolean hasLiveGame() {
+        HarmonyActivity a=game.get();
+        return a!=null && !a.isFinishing() && !a.isDestroyed();
+    }
+
+    // A resizable SDL window may request USER orientation after startup.
+    @Override public void setRequestedOrientation(int ignored) {
+        super.setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+    }
+
     private final Handler handler = new Handler(Looper.getMainLooper());
     private TextView onlineOverlay;
     private TouchControls touchControls;
@@ -84,7 +97,9 @@ public class HarmonyActivity extends SDLActivity {
         }
         CrashReport.installJavaHandler(this);
         super.onCreate(savedInstanceState);
-        FramePacing.apply(this, mLayout);
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        game = new java.lang.ref.WeakReference<>(this);
+        pacing = FramePacing.apply(this, mLayout);
         try {
             WifiManager wifi = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
             if (wifi != null) {
@@ -140,7 +155,25 @@ public class HarmonyActivity extends SDLActivity {
     }
 
     @Override
-    protected void onDestroy() {
+    protected void onPause() {
+        if (touchControls != null) touchControls.releaseAll();
+        handler.removeCallbacks(poll);
+        if (pacing != null) pacing.background(true);
+        super.onPause();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (pacing != null) pacing.background(false);
+        if (onlineOverlay!=null) {
+            handler.removeCallbacks(poll);
+            handler.postDelayed(poll,1000);
+        }
+    }
+
+    @Override protected void onDestroy() {
+        if (game.get()==this) game.clear();
+        if (pacing != null) pacing.close();
         if (multicastLock != null && multicastLock.isHeld()) multicastLock.release();
         handler.removeCallbacks(poll);
         if (touchControls != null) touchControls.release();
@@ -192,6 +225,8 @@ public class HarmonyActivity extends SDLActivity {
         String code = newest.optString("invite_code", "");
         String state = newest.optString("session_state", "lobby");
         int players = newest.optInt("player_count", 0);
+        if (pacing!=null) pacing.setNetworkSession(players>1 || "hosting".equals(mode)
+                || "joining".equals(mode) || "joined".equals(mode));
         int max = newest.optInt("max_players", 0);
         // Show the code only while the hosted lobby is still taking players. Finalizing the team
         // closes the free seats (max_players drops to the team size), which hides it; searching

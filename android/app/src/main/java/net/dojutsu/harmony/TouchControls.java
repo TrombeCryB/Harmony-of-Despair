@@ -378,7 +378,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
         }
     }
 
-    private void releaseAll() {
+    void releaseAll() {
         fingers.clear();
         stickHeld = false;
         setStick(0, 0);

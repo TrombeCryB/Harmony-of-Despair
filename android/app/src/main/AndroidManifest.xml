@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="net.dojutsu.harmony.smooth"
-    android:versionCode="57"
-    android:versionName="0.43-gl.8"
+    android:versionCode="80"
+    android:versionName="0.43-gl.31"
     android:installLocation="internalOnly">
 
     <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33" />
@@ -23,6 +23,7 @@
 
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
+        android:resizeableActivity="false"
         android:allowBackup="false"
         android:debuggable="false"
         android:requestLegacyExternalStorage="true"
@@ -32,7 +33,7 @@
 
         <activity android:name="net.dojutsu.harmony.LauncherActivity"
             android:label="@string/app_name"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="landscape"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -46,7 +47,7 @@
             android:launchMode="singleInstance"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
-            android:screenOrientation="sensorLandscape"
+            android:screenOrientation="landscape"
             android:exported="false" />
     </application>
 </manifest>

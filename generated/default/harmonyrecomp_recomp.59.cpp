@@ -18612,6 +18612,9 @@ loc_826137B0:
 	return;
 }
 
+#if defined(__ANDROID__) && defined(HOD_ANDROID_WAIT)
+extern "C" void HodBackoff();
+#endif
 DEFINE_REX_FUNC(sub_82615358) {
 	REX_FUNC_PROLOGUE();
 	uint32_t ea{};
@@ -18646,6 +18649,10 @@ loc_8261535C:
 	// b 0x8261539c
 	goto loc_8261539C;
 loc_8261537C:
+#if defined(__ANDROID__) && defined(HOD_ANDROID_WAIT)
+	// The previous iteration released the runtime mutex before branching here.
+	HodBackoff();
+#endif
 	// db16cyc
 loc_82615380:
 	// mfmsr r8
