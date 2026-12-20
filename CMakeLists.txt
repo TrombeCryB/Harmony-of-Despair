@@ -103,6 +103,8 @@ endif()
 # Compile only the Android entrypoint against the matching prebuilt runtime.
 # Keep DLC and SDL from the 0.43-zh package, including their external ABI.
 if(ANDROID AND HOD_ANDROID_LIBS AND REXSDK_DIR)
+    set_property(SOURCE generated/default/harmonyrecomp_recomp.59.cpp APPEND
+        PROPERTY COMPILE_DEFINITIONS HOD_ANDROID_WAIT=1)
     add_library(hod_main SHARED
         ${HARMONYRECOMP_SOURCES} src/android_main.cpp src/native_bounds.cpp
         "${REXSDK_DIR}/src/ui/windowed_app_main_sdl.cpp"

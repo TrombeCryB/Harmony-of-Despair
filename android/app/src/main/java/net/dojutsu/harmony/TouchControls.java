@@ -78,6 +78,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     private boolean stickMode;  // in a stage: analog stick instead of the D-pad
     private int presence = -1;
     private final boolean[] pressed = new boolean[TRIGGER_BASE + 6];
+    private final boolean[] next = new boolean[pressed.length];
     private boolean attached;
     private boolean wanted;
 
@@ -329,7 +330,7 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
     }
 
     private void update(MotionEvent event, int liftedIndex) {
-        boolean[] next = new boolean[pressed.length];
+        java.util.Arrays.fill(next, false);
         int axisX = 0, axisY = 0;
         for (int i = 0; i < event.getPointerCount(); i++) {
             if (i == liftedIndex) continue;
@@ -362,12 +363,12 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
                 next[held] = true;
             }
         }
-        setStick(axisX, axisY);
-        apply(next);
+        apply(setStick(axisX, axisY));
         if (stickMode) invalidate();
     }
 
-    private void setStick(int x, int y) {
+    private boolean setStick(int x, int y) {
+        if (x == stickAxisX && y == stickAxisY) return false;
         if (x != stickAxisX) {
             stickAxisX = x;
             if (attached) nativeSetAxis(AXIS_LEFTX, x);
@@ -376,17 +377,18 @@ final class TouchControls extends View implements InputManager.InputDeviceListen
             stickAxisY = y;
             if (attached) nativeSetAxis(AXIS_LEFTY, y);
         }
+        return true;
     }
 
-    private void releaseAll() {
+    void releaseAll() {
         fingers.clear();
         stickHeld = false;
-        setStick(0, 0);
-        apply(new boolean[pressed.length]);
+        java.util.Arrays.fill(next, false);
+        apply(setStick(0, 0));
     }
 
-    private void apply(boolean[] next) {
-        boolean changed = false, tap = false;
+    private void apply(boolean changed) {
+        boolean tap = false;
         for (int i = 0; i < next.length; i++) {
             if (next[i] == pressed[i]) continue;
             pressed[i] = next[i];

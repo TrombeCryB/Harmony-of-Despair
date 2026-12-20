@@ -68,6 +68,13 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        setRequestedOrientation(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE);
+        if (HarmonyActivity.hasLiveGame()) {
+            startActivity(new Intent(this,HarmonyActivity.class)
+                    .addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
+            finish();
+            return;
+        }
         CrashReport.installJavaHandler(this);
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
 
@@ -214,7 +221,7 @@ public class LauncherActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (!importing) refreshSetup();
+        if (!isFinishing() && !importing) refreshSetup();
     }
 
     private boolean hasFileAccess() {

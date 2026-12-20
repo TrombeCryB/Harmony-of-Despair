@@ -33,9 +33,11 @@ try {
     if ($LASTEXITCODE) { throw 'CMake failed.' }
     cmake --build "$SdkRoot/out/hod" --target rexgpu-xenos --parallel $Jobs
     if ($LASTEXITCODE) { throw 'Native build failed.' }
+    # The client embeds a second CMake build of the SDK. Keep its libraries
+    # out of the standalone GPU build used for packaging.
     $entry = Join-Path $BuildDir 'entry'
     cmake -S "$PSScriptRoot/../../.." -B $entry -G Ninja "-DHOD_ANDROID_LIBS:PATH=$libs" `
-        "-DREXSDK_DIR:PATH=$SdkRoot" "-DCMAKE_TOOLCHAIN_FILE=$NdkRoot/build/cmake/android.toolchain.cmake" `
+        "-DREXSDK_DIR:PATH=$SdkRoot" "-DREXGLUE_OUTPUT_DIR:PATH=$entry/rex-output" "-DCMAKE_TOOLCHAIN_FILE=$NdkRoot/build/cmake/android.toolchain.cmake" `
         -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-29 -DANDROID_STL=c++_shared `
         -DCMAKE_BUILD_TYPE=Release -DREXGLUE_ENABLE_TRACY=OFF -DREXGLUE_USE_PREGENERATED=ON -DREXGLUE_RECOMP_DEBUG_INFO=none
     if ($LASTEXITCODE) { throw 'Entry configuration failed.' }

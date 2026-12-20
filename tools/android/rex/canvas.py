@@ -10,6 +10,18 @@ def compile_canvas(out):
     src = sp.check_output(['git','-C',port,'show',revision+':app/render.hpp']).decode()
     body = src[src.index('struct Color '):src.index('struct Frame ')]
     body += src[src.index('struct Canvas {'):src.index('struct Renderer:Canvas')]
+    # Original 2D atlas batcher for native sprite streams. Keep the OES
+    # presenter independent so a partially understood frame can fall back.
+    sprites=body.replace("float x,y,u,v;Color c;", "float x,y,u,v;Color c;float clipW=1,clipZ=0;")
+    sprites=sprites.replace("layout(location=2) in vec4 tint;", "layout(location=2) in vec4 tint;\nlayout(location=3) in vec2 clipWZ;")
+    sprites=sprites.replace("st=uv;", "gl_Position.zw=clipWZ.yx;st=uv;")
+    sprites=sprites.replace("glDisable(GL_DEPTH_TEST);", "glVertexAttribPointer(3,2,GL_FLOAT,GL_FALSE,sizeof(Vertex),reinterpret_cast<void*>(uintptr_t(32))); glEnableVertexAttribArray(3);glDisable(GL_DEPTH_TEST);")
+    # Palette flash uses the interpolated vertex color wherever the sampled
+    # sprite has coverage, including nonzero alpha at filtered edges.
+    assert 'pixel=texture(atlas,st)*bias;' in sprites
+    sprites=sprites.replace('uniform sampler2D atlas;', 'uniform sampler2D atlas; uniform bool flash; uniform vec4 floorColor;')
+    sprites=sprites.replace('pixel=texture(atlas,st)*bias;', 'vec4 t=texture(atlas,st); pixel=(flash && t.a>0.)?bias:max(t,floorColor)*bias;')
+    (out/'port_sprites.inc').write_text(sprites,encoding='utf-8')
     # Use the platform's external texture directly, without glReadPixels or a CPU copy.
     for old,new in [
         ('out highp vec2 st;', 'uniform highp mat4 transform;\nout highp vec2 st;'),
