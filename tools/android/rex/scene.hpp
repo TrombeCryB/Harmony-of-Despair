@@ -71,10 +71,25 @@ struct Batch {
   std::shared_ptr<Texture> texture;
   unsigned first, count, blend;
   int l, t, r, b;
-  bool smooth, page, flash;
+  bool smooth;
+  unsigned page;
+  bool flash;
   unsigned target = 0, sampled = 0;
+  unsigned faces = 0;
 };
+// Each page resolve has its own guest address. Keep the original commands
+// alive until the guest overwrites that address. The GL thread may skip
+// intermediate swaps, so a page cannot depend on a previously displayed frame.
+struct Page {
+  std::vector<Batch> batches;
+  std::vector<atlas::Vertex> vertices;
+};
+using PageRef = std::shared_ptr<const Page>;
+constexpr unsigned kPages = 4;
 struct Frame {
+  std::array<PageRef, kPages> pages{};
+  unsigned resolved = 0;
+  bool readingPages = false;
   std::array<u32, 256> gamma{};
   std::vector<Batch> batches;
   std::vector<atlas::Vertex> vertices;
@@ -84,6 +99,9 @@ struct Frame {
   unsigned total = 0, culled = 0, converted = 0, failed = 0, serial = 0;
   void clear() {
     book = false;
+    pages = {};
+    resolved = 0;
+    readingPages = false;
     building = 0;
     targets = {};
     batches.clear();
@@ -177,7 +195,52 @@ struct Stream {
   size_t bytes = 0;
   std::unordered_map<u64, Cached> cache;
   std::unordered_map<u32, u64> palettes;
+  struct PageSlot {
+    u32 address = 0;
+    PageRef content;
+    unsigned last = 0;
+  };
+  std::array<PageSlot, kPages> slots{};
+  void resolvePage(u32 address) {
+    if (!address || frame.failed) return;
+    auto* slot = &slots.front();
+    for (auto& item : slots) {
+      if (item.address == address) {
+        slot = &item;
+        break;
+      }
+      if (!item.address || item.last < slot->last) slot = &item;
+    }
+    auto page = std::make_shared<Page>();
+    for (unsigned i = frame.resolved; i < frame.batches.size(); ++i) {
+      Batch b = frame.batches[i];
+      if (b.target || b.page || b.sampled || !b.count) continue;
+      auto from = frame.vertices.begin() + b.first;
+      b.first = page->vertices.size();
+      page->vertices.insert(page->vertices.end(), from, from + b.count);
+      page->batches.push_back(b);
+    }
+    frame.resolved = frame.batches.size();
+    *slot = {address, std::move(page), serial};
+  }
+  unsigned readPage(u32 address) {
+    if (!address) return 0;
+    for (unsigned i = 0; i < slots.size(); ++i) {
+      auto& item = slots[i];
+      if (item.address != address || !item.content) continue;
+      if (frame.pages[i] && frame.pages[i] != item.content) {
+        ++frame.failed;
+        return 0;
+      }
+      frame.pages[i] = item.content;
+      item.last = serial;
+      frame.readingPages = true;
+      return i + 1;
+    }
+    return 0;
+  }
   void reset() {
+    slots = {};
     good = maps = passes = 0;
     bypass = false;
     cache.clear();
@@ -525,6 +588,8 @@ struct Stream {
           size == 0x04380780 &&
           (color || (control == 0x100100 && format == 0x1000302) ||
            (control == 0x100000 && format == 0x1000300));
+      if (size == 0x04380780 && control == 0x100100 && format == 0x1000302)
+        resolvePage(r[0x2319]);
       if (frame.building && stage && color) {
         frame.targets[frame.building - 1] = r[0x2319];
         frame.building = 0;
@@ -667,9 +732,11 @@ struct Stream {
     auto* tex = r + 0x4800;
     auto* palette = r + 0x4806;
     std::shared_ptr<Texture> data;
-    const bool page = frame.book && ps == kTint && (tex[1] & 63) == 6 &&
-                      Source(tex).w == 1920 && Source(tex).h == 1080 &&
-                      r[0x2201] == 0x10706;
+    const unsigned page = ps == kTint && (tex[1] & 63) == 6 &&
+                                  Source(tex).w == 1920 && Source(tex).h == 1080
+                              ? readPage(tex[1] & ~4095u)
+                              : 0;
+    const unsigned faces = page ? (r[0x2205] & 7u) : 0;
     unsigned sampled = 0;
     if (ps == kTint && Source(tex).w == 1024 && Source(tex).h == 600) {
       for (unsigned i = 0; i < 2; i++)
@@ -756,19 +823,19 @@ struct Stream {
         indexed ? f32(r[0x4400 + 12]) != 1 : ((tex[3] >> 19) & 3) == 1;
     unsigned blend = r[0x2201];
     if (blend == 0x1610706) frame.book = true;
-    if (!frame.batches.empty()) {
+    if (frame.batches.size() > frame.resolved) {
       auto& prev = frame.batches.back();
       if (!prev.target && prev.sampled == sampled && prev.flash == flash &&
-          prev.page == page && prev.texture == data && prev.blend == blend &&
-          prev.smooth == smooth && prev.l == l && prev.t == t && prev.r == rr &&
-          prev.b == b) {
+          prev.page == page && prev.faces == faces && prev.texture == data &&
+          prev.blend == blend && prev.smooth == smooth && prev.l == l &&
+          prev.t == t && prev.r == rr && prev.b == b) {
         prev.count += n;
         ++frame.converted;
         return bypass;
       }
     }
-    frame.batches.push_back(
-        {data, first, n, blend, l, t, rr, b, smooth, page, flash, 0, sampled});
+    frame.batches.push_back({data, first, n, blend, l, t, rr, b, smooth, page,
+                             flash, 0, sampled, faces});
     ++frame.converted;
     return bypass;
   }
@@ -790,7 +857,12 @@ struct SceneGL {
     std::weak_ptr<Texture> owner;
   };
   std::unordered_map<u64, Slot> textures;
-  GLuint white = 0, book = 0, fbo = 0, scene = 0, curve = 0, post = 0;
+  struct PageGL {
+    GLuint name = 0;
+    std::weak_ptr<const Page> source;
+  };
+  std::array<PageGL, kPages> sheets{};
+  GLuint white = 0, fbo = 0, scene = 0, curve = 0, post = 0;
   GLuint models[2]{}, depth = 0;
   void renderModels() {
     if (!image.targets[0]) return;
@@ -882,7 +954,6 @@ void main(){
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       glGenTextures(1, &scene);
-      glGenTextures(1, &book);
     }
     if (previous != image.gamma) {
       std::array<u32, 256> lut{};
@@ -902,11 +973,6 @@ void main(){
     if (width != w || height != h) {
       width = w;
       height = h;
-      glBindTexture(GL_TEXTURE_2D, book);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
-                   GL_UNSIGNED_BYTE, nullptr);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
       glBindTexture(GL_TEXTURE_2D, scene);
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA,
                    GL_UNSIGNED_BYTE, nullptr);
@@ -925,7 +991,7 @@ void main(){
     glDeleteTextures(2, models);
     if (fbo) glDeleteFramebuffers(1, &fbo);
     if (post) glDeleteProgram(post);
-    glDeleteTextures(1, &book);
+    for (auto& sheet : sheets) glDeleteTextures(1, &sheet.name);
     glDeleteTextures(1, &scene);
     glDeleteTextures(1, &curve);
     if (white) glDeleteTextures(1, &white);
@@ -966,6 +1032,72 @@ void main(){
       white = name;
     return name;
   }
+  bool flashing = false;
+  void drawBatch(const Batch& batch, int sw, int sh) {
+    // A turning sheet has front and back geometry. The two faces often
+    // reference different textures even when they occupy the same pixels.
+    if (batch.faces & 3u) {
+      glEnable(GL_CULL_FACE);
+      glFrontFace(batch.faces & 4u ? GL_CW : GL_CCW);
+      glCullFace((batch.faces & 3) == 3 ? GL_FRONT_AND_BACK
+                 : (batch.faces & 1)    ? GL_FRONT
+                                        : GL_BACK);
+    } else {
+      glDisable(GL_CULL_FACE);
+    }
+    if (flashing != batch.flash) {
+      flashing = batch.flash;
+      glUniform1i(flashUniform, flashing);
+    }
+    auto name = batch.page      ? sheets[batch.page - 1].name
+                : batch.sampled ? models[batch.sampled - 1]
+                                : upload(batch.texture);
+    glBindTexture(GL_TEXTURE_2D, name);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
+                    batch.smooth ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
+                    batch.smooth ? GL_LINEAR : GL_NEAREST);
+    glBlendFuncSeparate(
+        GL_SRC_ALPHA,
+        (batch.blend & 0x1f00) == 0x100 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA,
+        GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+    glScissor(batch.l * sw / 1920, (1080 - batch.b) * sh / 1080,
+              std::max(0, (batch.r - batch.l) * sw / 1920),
+              std::max(0, (batch.b - batch.t) * sh / 1080));
+    renderer.bound = name;
+    glDrawArrays(GL_TRIANGLES, batch.first, batch.count);
+  }
+  void paintPages() {
+    for (unsigned i = 0; i < kPages; ++i) {
+      auto& content = image.pages[i];
+      auto& sheet = sheets[i];
+      if (!content || sheet.source.lock() == content) continue;
+      if (!sheet.name) {
+        glGenTextures(1, &sheet.name);
+        glBindTexture(GL_TEXTURE_2D, sheet.name);
+        glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 1920, 1080);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      }
+      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_TEXTURE_2D, sheet.name, 0);
+      if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+        throw std::runtime_error("Page FBO");
+      glViewport(0, 0, 1920, 1080);
+      glDisable(GL_SCISSOR_TEST);
+      glClearColor(0, 0, 0, 0);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glEnable(GL_SCISSOR_TEST);
+      glBufferData(GL_ARRAY_BUFFER,
+                   content->vertices.size() * sizeof(atlas::Vertex),
+                   content->vertices.data(), GL_STREAM_DRAW);
+      for (const auto& batch : content->batches) drawBatch(batch, 1920, 1080);
+      sheet.source = content;
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D,
+                           scene, 0);
+  }
   bool paint(int w, int h, int sw, int sh) {
     if (!sceneMode.load()) return false;
     {
@@ -990,6 +1122,15 @@ void main(){
     glUseProgram(renderer.program);
     glBindVertexArray(renderer.vao);
     glBindBuffer(GL_ARRAY_BUFFER, renderer.buffer);
+    glEnable(GL_BLEND);
+    flashing = false;
+    glUniform1i(flashUniform, 0);
+    if (image.readingPages) paintPages();
+    glUniform1i(flashUniform, 0);
+    flashing = false;
+    glDisable(GL_CULL_FACE);
+    glCullFace(GL_BACK);
+    glFrontFace(GL_CCW);
     glDisable(GL_SCISSOR_TEST);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -999,55 +1140,20 @@ void main(){
     glEnable(GL_SCISSOR_TEST);
     glBufferData(GL_ARRAY_BUFFER, image.vertices.size() * sizeof(atlas::Vertex),
                  image.vertices.data(), GL_STREAM_DRAW);
-    // Only the book UI re-samples its color target. In-game captions use
-    // the same blend state but go directly on top of the completed scene.
-    const bool usesPage =
-        std::any_of(image.batches.begin(), image.batches.end(),
-                    [](const Batch& batch) { return batch.page; });
-    if (image.book && !usesPage)
+    // Battle captions share the book blend state but are not re-sampled.
+    if (image.book && !image.readingPages)
       std::stable_partition(
           image.batches.begin(), image.batches.end(),
           [](const Batch& batch) { return batch.blend != 0x1610706; });
-    bool drawingBook = false, flashing = false;
-    glUniform1i(flashUniform, 0);
     renderModels();
-    for (auto& batch : image.batches) {
-      if (batch.target) continue;
-      if (drawingBook != (usesPage && batch.blend == 0x1610706)) {
-        drawingBook = !drawingBook;
-        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                               GL_TEXTURE_2D, drawingBook ? book : scene, 0);
-        glDisable(GL_SCISSOR_TEST);
-        glClearColor(0, 0, 0, drawingBook ? 0.f : 1.f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        glEnable(GL_SCISSOR_TEST);
-      }
-      if (flashing != batch.flash) {
-        flashing = batch.flash;
-        glUniform1i(flashUniform, flashing);
-      }
-      auto name = batch.page      ? book
-                  : batch.sampled ? models[batch.sampled - 1]
-                                  : upload(batch.texture);
-      glBindTexture(GL_TEXTURE_2D, name);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
-                      batch.smooth ? GL_LINEAR : GL_NEAREST);
-      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER,
-                      batch.smooth ? GL_LINEAR : GL_NEAREST);
-      glBlendFuncSeparate(
-          GL_SRC_ALPHA,
-          (batch.blend & 0x1f00) == 0x100 ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA,
-          GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-      glScissor(x + batch.l * sw / 1920, y + (1080 - batch.b) * sh / 1080,
-                std::max(0, (batch.r - batch.l) * sw / 1920),
-                std::max(0, (batch.b - batch.t) * sh / 1080));
-      renderer.bound = name;
-      glDrawArrays(GL_TRIANGLES, batch.first, batch.count);
+    const auto start = image.readingPages ? image.resolved : 0;
+    for (unsigned i = start; i < image.batches.size(); ++i) {
+      auto& batch = image.batches[i];
+      if (!batch.target) drawBatch(batch, sw, sh);
     }
+    glDisable(GL_CULL_FACE);
+    glFrontFace(GL_CCW);
     glDisable(GL_SCISSOR_TEST);
-    if (drawingBook)
-      glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                             GL_TEXTURE_2D, scene, 0);
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glDisable(GL_BLEND);
     glUseProgram(post);
