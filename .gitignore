@@ -11,5 +11,23 @@ harmonyrecomp-user.cfg
 __pycache__/
 *.pyc
 
+# Local Android packages, signatures, cache records and device data
+*.apk
+*.idsig
+*.keystore
+*.jks
+*.xsh
+*.xpso
+/HoD/
+/Android/data/
+/game-data/
+/game/
+/tools/android/zh/seed.h
+
+# Local Android signing and build inputs
+*.p12
+release.pass
+/.local-android/
+
 # Launcher icon art stays local
 tools/launcher/Harmony.ico

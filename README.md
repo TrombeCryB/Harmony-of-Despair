@@ -1,5 +1,13 @@
 # 恶魔城：绝望的和声 · Android 中文增强版
 
+## Android 0.43-gl.8 性能更新
+
+[构建方法、实测数据和存档说明](docs/ANDROID-CANVAS.md) · [运行库补丁](thirdparty/patches/rexglue-android-canvas.patch)
+
+此版本保留原版界面，优化战斗中的函数调度、二维范围计算和触控读取，采用 hod-port 的 GLES Canvas 输出画面。安装后显示为 **Harmony of Despair**，包名为 `net.dojutsu.harmony.smooth`。下方 APK 链接仍对应早期的 0.43 中文版。两个应用的存档目录独立，换包前请先备份。
+
+## Android 0.43 中文版
+
 [下载 Android 0.43 中文版 APK](https://github.com/TrombeCryB/Harmony-of-Despair/releases/download/android-0.43-zh.1/HarmonyRecomp-Android-0.43-zh.apk) · [发布说明与校验值](https://github.com/TrombeCryB/Harmony-of-Despair/releases/tag/android-0.43-zh.1) · [Android 源码与使用说明](https://github.com/TrombeCryB/Harmony-of-Despair/tree/android-zh#readme)
 
 本分支基于 [Dojutsu 的 Android 0.43](https://github.com/Dojutsu/Harmony-of-Despair/commit/e26016f28e6eb28888a5118e0436c3efc3c7ffef)，适用于 ARM64 安卓设备。在联想 Y700、Android 16 上做过实机测试。**公开发布只提供启动器和工具。游戏本体、TU2 更新、DLC 和中文文本请自行准备。**
@@ -25,11 +33,11 @@ Android 移植、虚拟按键、手柄支持和原有视角选项来自上游。
 - 游戏内从“单人游戏 → 更换角色”查看追加角色。主菜单“下载内容”使用原商店入口，无法列出本地 DLC。追加章节受游戏进度限制。
 - 想拉近镜头，可在“视角设置”中将“不登记”的位置改成 **3x**，选择“完成”，再用右摇杆按键 **R3** 切换。
 
-## 性能与限制
+## 早期 0.43 中文版性能与限制
 
 在 Y700 上，空缓存启动预建了 29 条管线，再次启动复用了全部 29 条。预建阶段实测约 0.18～0.19 秒。菜单约 60 帧，第 10 章用夏诺雅测试时仍出现每秒约 40～46 帧的时段。这是短时游戏提交帧数，不能保证全程稳定 60 帧。
 
-仓库的 `master` 保留上游项目文件。Android 中文增强功能在 [`android-zh` 分支](https://github.com/TrombeCryB/Harmony-of-Despair/tree/android-zh)，启动器见 [Releases](https://github.com/TrombeCryB/Harmony-of-Despair/releases)。
+Android 更新已合入 `master`，独立开发分支为 [`android-zh` 分支](https://github.com/TrombeCryB/Harmony-of-Despair/tree/android-zh)，启动器见 [Releases](https://github.com/TrombeCryB/Harmony-of-Despair/releases)。
 
 ---
 

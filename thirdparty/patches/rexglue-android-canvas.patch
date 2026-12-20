@@ -1,0 +1,1318 @@
+diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
+index d715d6b..ee8e6e4 100644
+--- a/include/rex/graphics/command_processor.h
++++ b/include/rex/graphics/command_processor.h
+@@ -236,6 +236,16 @@ class CommandProcessor {
+   RegisterFile* register_file_ = nullptr;
+ 
+   std::atomic<bool> worker_running_;
++#if defined(__ANDROID__)
++  // Owned by the command thread. This occupies existing alignment padding.
++  bool paired_primary_ = false;
++  void FlushPairedPrimary() {
++    if (paired_primary_) {
++      paired_primary_ = false;
++      OnPrimaryBufferEnd();
++    }
++  }
++#endif
+   system::object_ref<system::XHostThread> worker_thread_;
+ 
+   std::queue<std::function<void()>> pending_fns_;
+diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
+index 1937fd6..90cbb65 100644
+--- a/include/rex/input/sdl/sdl_input_driver.h
++++ b/include/rex/input/sdl/sdl_input_driver.h
+@@ -10,6 +10,7 @@
+  */
+ 
+ #pragma once
++#include <rex/hod_timing.h>
+ 
+ #include <atomic>
+ #include <mutex>
+@@ -70,6 +71,9 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+     DeviceId id;
+     // Per pad rather than per guest user, so it survives reassignment.
+     KeystrokeState keystroke;
++#ifdef __ANDROID__
++    rex::hod::Buttons latch;
++#endif
+   };
+ 
+   // WindowListener
+diff --git a/include/rex/ui/surface.h b/include/rex/ui/surface.h
+index a302000..3c39945 100644
+--- a/include/rex/ui/surface.h
++++ b/include/rex/ui/surface.h
+@@ -48,6 +48,10 @@ class Surface {
+ 
+   Surface(const Surface& surface) = delete;
+   Surface& operator=(const Surface& surface) = delete;
++#ifdef __ANDROID__
++  // Preserve the legacy out-of-line destructor in the Android runtime ABI.
++  __attribute__((used))
++#endif
+   virtual ~Surface() = default;
+ 
+   virtual TypeIndex GetType() const = 0;
+diff --git a/include/rex/ui/surface_android.h b/include/rex/ui/surface_android.h
+index a913089..f140398 100644
+--- a/include/rex/ui/surface_android.h
++++ b/include/rex/ui/surface_android.h
+@@ -8,8 +8,10 @@
+  */
+ 
+ #include <rex/ui/surface.h>
++#include <memory>
+ 
+ struct ANativeWindow;
++std::shared_ptr<ANativeWindow> HodCanvasTarget();
+ 
+ namespace rex {
+ namespace ui {
+@@ -17,6 +19,8 @@ namespace ui {
+ class AndroidNativeWindowSurface final : public Surface {
+  public:
+   explicit AndroidNativeWindowSurface(ANativeWindow* window) : window_(window) {}
++  explicit AndroidNativeWindowSurface(std::shared_ptr<ANativeWindow> canvas)
++      : window_(canvas.get()), canvas_(std::move(canvas)) {}
+   TypeIndex GetType() const override { return kTypeIndex_AndroidNativeWindow; }
+   ANativeWindow* window() const { return window_; }
+ 
+@@ -25,6 +29,7 @@ class AndroidNativeWindowSurface final : public Surface {
+ 
+  private:
+   ANativeWindow* window_;
++  std::shared_ptr<ANativeWindow> canvas_;
+ };
+ 
+ }  // namespace ui
+diff --git a/include/rex/ui/vulkan/presenter.h b/include/rex/ui/vulkan/presenter.h
+index 838b0fd..f6950fe 100644
+--- a/include/rex/ui/vulkan/presenter.h
++++ b/include/rex/ui/vulkan/presenter.h
+@@ -322,7 +322,11 @@ class VulkanPresenter final : public Presenter {
+       VkCommandBuffer draw_command_buffer_ = VK_NULL_HANDLE;
+     };
+ 
++#ifdef __ANDROID__
++    static constexpr uint32_t kSubmissionCount = 2;
++#else
+     static constexpr uint32_t kSubmissionCount = 3;
++#endif
+ 
+     struct GuestOutputPaintPipeline {
+       // Created on initialization.
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index d7c6ea3..bdecc2b 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -186,6 +186,59 @@ static bool ParseProcMapsLine(const std::string& line, LinuxMapEntry& out) {
+ // Find the mapping entry in /proc/self/maps that contains the given address
+ static bool FindEntryForAddress(void* address, LinuxMapEntry& out_entry) {
+   const uintptr_t addr = reinterpret_cast<uintptr_t>(address);
++#if REX_PLATFORM_ANDROID
++  // QueryProtect runs on the watch fault path. Read a fresh map but only
++  // decode the address/perms prefix. Avoid iostream, sscanf and heap use.
++  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
++  if (fd < 0) return false;
++  char buf[4096], prefix[48];
++  size_t used = 0;
++  bool done = false, found = false;
++  while (!done) {
++    const ssize_t n = read(fd, buf, sizeof(buf));
++    if (n < 0 && errno == EINTR) continue;
++    if (n <= 0) break;
++    const char* cursor = buf;
++    const char* end = buf + n;
++    while (cursor < end) {
++      auto eol = static_cast<const char*>(memchr(cursor, '\n', end - cursor));
++      size_t count = (eol ? eol : end) - cursor;
++      if (count > sizeof(prefix) - used) count = sizeof(prefix) - used;
++      memcpy(prefix + used, cursor, count);
++      used += count;
++      if (!eol) break;
++      cursor = eol + 1;
++      const char* at = prefix;
++      const char* limit = prefix + used;
++      used = 0;
++      auto hex = [&](uintptr_t& value, char delimiter) {
++        const char* first = at;
++        while (at < limit && *at != delimiter) {
++          unsigned digit = *at >= '0' && *at <= '9' ? *at - '0' :
++                           *at >= 'a' && *at <= 'f' ? *at - 'a' + 10 : 16;
++          if (digit > 15 || value > UINTPTR_MAX / 16) return false;
++          value = value * 16 + digit;
++          ++at;
++        }
++        if (at == first || at == limit) return false;
++        ++at;
++        return true;
++      };
++      LinuxMapEntry entry;
++      if (!hex(entry.start, '-') || !hex(entry.end, ' ') || limit - at < 4) continue;
++      if (entry.end <= addr) continue;
++      done = true;  // Linux emits mappings in ascending order.
++      if (entry.start <= addr) {
++        memcpy(entry.perms, at, 4);
++        out_entry = entry;
++        found = true;
++      }
++      break;
++    }
++  }
++  close(fd);
++  return found;
++#else
+   std::ifstream maps("/proc/self/maps");
+   if (!maps.is_open())
+     return false;
+@@ -200,6 +253,7 @@ static bool FindEntryForAddress(void* address, LinuxMapEntry& out_entry) {
+     }
+   }
+   return false;
++#endif
+ }
+ 
+ // Check if [base, base+length) is fully covered by existing mappings (no gaps)
+diff --git a/src/core/threading_posix.cpp b/src/core/threading_posix.cpp
+index eaebd3b..aafa8a8 100644
+--- a/src/core/threading_posix.cpp
++++ b/src/core/threading_posix.cpp
+@@ -342,9 +342,10 @@ class PosixConditionBase {
+         cond_.wait(lock, predicate);
+         executed = true;  // Did not time out;
+       } else {
+-        executed = timeout <= std::chrono::milliseconds::zero()
+-                       ? cond_.wait_for(lock, timeout, predicate)
+-                       : cond_.wait_until(lock, deadline, predicate);
++        // The predicate was checked under the lock. A nonblocking poll must
++        // not drop it, enter a timed kernel wait and then reacquire it.
++        executed = timeout > std::chrono::milliseconds::zero() &&
++                   cond_.wait_until(lock, deadline, predicate);
+       }
+     }
+     if (executed) {
+diff --git a/src/graphics/CMakeLists.txt b/src/graphics/CMakeLists.txt
+index 0d8f8af..78bc008 100644
+--- a/src/graphics/CMakeLists.txt
++++ b/src/graphics/CMakeLists.txt
+@@ -133,10 +133,16 @@ endif()
+ # Everything PRIVATE: the plugin has no consumers. Never link the OBJECT
+ # libraries (rexcore/rexui) here; rexruntime already contains those objects
+ # and relinking them would duplicate global state.
+-target_link_libraries(rexgpu-xenos PRIVATE
+-    rexruntime
+-    xxHash::xxhash
+-)
++set(HOD_ANDROID_LIBS "" CACHE PATH "Directory of matching 0.43-zh arm64-v8a runtime libraries")
++if(ANDROID AND HOD_ANDROID_LIBS)
++    add_library(hod_warm SHARED IMPORTED)
++    set_target_properties(hod_warm PROPERTIES
++        IMPORTED_LOCATION "${HOD_ANDROID_LIBS}/libhodwarm.so")
++    target_compile_definitions(rexgpu-xenos PRIVATE HOD_ANDROID_WARM=1)
++    target_link_libraries(rexgpu-xenos PRIVATE hod_warm)
++endif()
++target_link_libraries(rexgpu-xenos PRIVATE rexruntime)
++target_link_libraries(rexgpu-xenos PRIVATE xxHash::xxhash)
+ 
+ if(REXGLUE_USE_VULKAN)
+     target_link_libraries(rexgpu-xenos PRIVATE
+diff --git a/src/graphics/command_processor.cpp b/src/graphics/command_processor.cpp
+index f77cbe4..45d5340 100644
+--- a/src/graphics/command_processor.cpp
++++ b/src/graphics/command_processor.cpp
+@@ -22,6 +22,9 @@
+ #include <rex/perf/counter.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/graphics/command_processor.h>
++#if defined(__ANDROID__)
++#include "hod_batch.h"
++#endif
+ #include <rex/graphics/flags.h>
+ #include <rex/graphics/graphics_system.h>
+ #include <rex/graphics/pipeline/texture/info.h>
+@@ -205,6 +208,9 @@ void CommandProcessor::WorkerThreadMain() {
+ 
+   while (worker_running_) {
+     while (!pending_fns_.empty()) {
++#if defined(__ANDROID__)
++      FlushPairedPrimary();
++#endif
+       auto fn = std::move(pending_fns_.front());
+       pending_fns_.pop();
+       fn();
+@@ -214,6 +220,9 @@ void CommandProcessor::WorkerThreadMain() {
+     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
+       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
+       // We've run out of commands to execute.
++#if defined(__ANDROID__)
++      FlushPairedPrimary();
++#endif
+       // We spin here waiting for new ones, as the overhead of waiting on our
+       // event is too high.
+       PrepareForWait();
+@@ -252,6 +261,9 @@ void CommandProcessor::WorkerThreadMain() {
+     // but no games seem to actually use it.
+   }
+ 
++#if defined(__ANDROID__)
++  FlushPairedPrimary();
++#endif
+   ShutdownContext();
+ }
+ 
+@@ -628,6 +640,15 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
+     }
+   } while (reader.read_count());
+ 
++#if defined(__ANDROID__)
++  // Producer and consumer may overlap. Preserve writeback after each slice and
++  // combine at most two slices into one submission, in original packet order.
++  if (hod::CanPair(write_index, write_ptr_index_.load(), paired_primary_)) {
++    paired_primary_ = true;
++    return write_index;
++  }
++  paired_primary_ = false;
++#endif
+   OnPrimaryBufferEnd();
+ 
+   return write_index;
+@@ -771,6 +792,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
+       result = ExecutePacketType3_INDIRECT_BUFFER(reader, packet, count);
+       break;
+     case PM4_WAIT_REG_MEM:
++#if defined(__ANDROID__)
++      FlushPairedPrimary();
++#endif
+       result = ExecutePacketType3_WAIT_REG_MEM(reader, packet, count);
+       break;
+     case PM4_REG_RMW:
+@@ -871,6 +895,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
+       break;
+     }
+     case PM4_WAIT_FOR_IDLE: {
++#if defined(__ANDROID__)
++      FlushPairedPrimary();
++#endif
+       // This opcode is used by 5454084E while going / being ingame.
+       assert_true(count == 1);
+       uint32_t value = reader->ReadAndSwap<uint32_t>();
+diff --git a/src/graphics/graphics_system.cpp b/src/graphics/graphics_system.cpp
+index 8f2fcb0..3cd39fa 100644
+--- a/src/graphics/graphics_system.cpp
++++ b/src/graphics/graphics_system.cpp
+@@ -12,6 +12,12 @@
+ #include <rex/graphics/graphics_system.h>
+ 
+ #include <algorithm>
++#if defined(__ANDROID__)
++#include <chrono>
++#include <thread>
++#include "hod_clock.h"
++extern "C" unsigned HodNextTick();
++#endif
+ #include <cctype>
+ #include <cstdint>
+ #include <functional>
+@@ -154,6 +160,32 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+         kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
+         double refresh_rate_hz = std::max(1.0, double(float(video_mode.refresh_rate)));
+         uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
++#if defined(__ANDROID__)
++        const uint64_t video_millihz = uint64_t(refresh_rate_hz * 1000.0 + 0.5);
++        hod::FrameClock cadence(guest_tick_frequency, chrono::Clock::QueryGuestTickCount());
++        while (vsync_worker_running_) {
++          const uint64_t rate = REXCVAR_GET(vsync) ? video_millihz : 1000000;
++          if (rate == 60000 && chrono::Clock::guest_time_scalar() == 1.0) {
++            const unsigned ticks = HodNextTick();
++            for (unsigned i = 0; i < ticks && vsync_worker_running_; ++i) MarkVblank();
++            continue;
++          }
++          uint64_t due = cadence.advance(chrono::Clock::QueryGuestTickCount(), rate);
++          if (due) {
++            for (uint64_t i = 0; i < due && vsync_worker_running_; ++i) {
++              MarkVblank();
++            }
++            // Re-sample after callbacks so their cost is included in this period.
++            continue;
++          }
++          // Sleep to the next guest deadline. Recheck the clock on every wake,
++          // including early wakes. Keep the original 1 kHz unsynced mode.
++          const double speed = std::max(0.01, chrono::Clock::guest_time_scalar());
++          const double ns = cadence.remaining_ticks() * 1e9 / (guest_tick_frequency * speed);
++          std::this_thread::sleep_for(std::chrono::nanoseconds(
++              std::clamp<int64_t>(int64_t(ns), 1000, 42000000)));
++        }
++#else
+         uint64_t vsync_interval_ticks =
+             std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
+         uint64_t no_vsync_interval_ticks = std::max(uint64_t(1), guest_tick_frequency / 1000);
+@@ -168,6 +200,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+           }
+           rex::thread::Sleep(std::chrono::milliseconds(1));
+         }
++#endif
+         return 0;
+       }));
+   // TODO: set_can_debugger_suspend not yet ported
+@@ -181,7 +214,6 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
+ void GraphicsSystem::Shutdown() {
+   if (command_processor_) {
+     command_processor_->Shutdown();
+-    command_processor_.reset();
+   }
+ 
+   if (vsync_worker_thread_) {
+@@ -189,6 +221,8 @@ void GraphicsSystem::Shutdown() {
+     vsync_worker_thread_->Wait(0, 0, 0, nullptr);
+     vsync_worker_thread_.reset();
+   }
++  // MarkVblank reads the command processor. Keep it alive until the worker joins.
++  command_processor_.reset();
+ 
+   if (presenter_) {
+     if (app_context_) {
+diff --git a/src/graphics/vulkan/command_processor.cpp b/src/graphics/vulkan/command_processor.cpp
+index 2e68cce..9549db9 100644
+--- a/src/graphics/vulkan/command_processor.cpp
++++ b/src/graphics/vulkan/command_processor.cpp
+@@ -10,6 +10,12 @@
+  */
+ 
+ #include <algorithm>
++#if defined(__ANDROID__)
++#include "../hod_stats.h"
++namespace {
++thread_local int hod_draws = 0, hod_submits = 0, hod_frame_count = 0;
++}
++#endif
+ #include <array>
+ #include <cstdint>
+ #include <cstring>
+@@ -2297,7 +2303,17 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   bool skip_present_due_async_placeholder = REXCVAR_GET(async_shader_compilation) &&
+                                             REXCVAR_GET(vulkan_async_skip_incomplete_frames) &&
+                                             frame_used_async_placeholder_pipeline_;
++#if defined(__ANDROID__)
++  static thread_local hod::SwapStats stats;
++  if (stats.enabled && ++hod_frame_count == 120) {
++    __android_log_print(ANDROID_LOG_INFO, "HoDBatch", "draws=%d submissions=%d frames=120",hod_draws,hod_submits);
++    hod_draws = hod_submits = hod_frame_count = 0;
++  }
++#endif
+   if (skip_present_due_async_placeholder) {
++#if defined(__ANDROID__)
++    if (stats.enabled) ++stats.skipped;
++#endif
+     static bool skipped_incomplete_frame_logged = false;
+     if (!skipped_incomplete_frame_logged) {
+       skipped_incomplete_frame_logged = true;
+@@ -2413,7 +2429,10 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+   uint32_t display_width = std::max(uint32_t(1), uint32_t(video_mode.display_width));
+   uint32_t display_height = std::max(uint32_t(1), uint32_t(video_mode.display_height));
+ 
+-  presenter->RefreshGuestOutput(
++#if defined(__ANDROID__)
++  const auto start = stats.enabled ? hod::SwapStats::Time::now() : hod::SwapStats::Time::time_point{};
++#endif
++  [[maybe_unused]] bool refreshed = presenter->RefreshGuestOutput(
+       guest_output_width, guest_output_height, display_width, display_height,
+       [this, guest_output_width, guest_output_height, frontbuffer_format, swap_texture_view,
+        swap_post_effect,
+@@ -2929,6 +2948,9 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
+         return true;
+       });
+ 
++#if defined(__ANDROID__)
++  if (stats.enabled) stats.Record(start, refreshed);
++#endif
+   // End the frame even if did not present for any reason (the image refresher
+   // was not called), to prevent leaking per-frame resources.
+   EndSubmission(true);
+@@ -3599,6 +3621,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t
+   SCOPE_profile_cpu_f("gpu");
+ #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
+ 
++#ifdef __ANDROID__
++  ++hod_draws;
++#endif
+   const RegisterFile& regs = *register_file_;
+   (void)index_buffer_info;
+   auto draw_fail = [&](const char* stage) {
+@@ -4998,7 +5023,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
+   // that for simplicity.
+   while (fences_awaited < fences_total) {
+     VkResult fence_status =
+-        dfn.vkWaitForFences(device, 1, &submissions_in_flight_fences_[fences_awaited], VK_TRUE, 0);
++        dfn.vkGetFenceStatus(device, submissions_in_flight_fences_[fences_awaited]);
+     if (fence_status != VK_SUCCESS) {
+       if (fence_status == VK_ERROR_DEVICE_LOST) {
+         device_lost_ = true;
+@@ -5247,6 +5272,9 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
+ 
+   // Make sure everything needed for submitting exist.
+   if (submission_open_) {
++#ifdef __ANDROID__
++    ++hod_submits;
++#endif
+     if (fences_free_.empty()) {
+       VkFenceCreateInfo fence_create_info;
+       fence_create_info.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+diff --git a/src/graphics/vulkan/pipeline_cache.cpp b/src/graphics/vulkan/pipeline_cache.cpp
+index 91ac08f..fecda91 100644
+--- a/src/graphics/vulkan/pipeline_cache.cpp
++++ b/src/graphics/vulkan/pipeline_cache.cpp
+@@ -27,6 +27,11 @@
+ #include <rex/cvar.h>
+ #include <rex/dbg.h>
+ #include <rex/filesystem.h>
++#if defined(HOD_ANDROID_WARM)
++namespace rex::filesystem {
++decltype(OpenFile) OpenWarm;
++}
++#endif
+ #include <rex/logging.h>
+ #include <rex/math.h>
+ #include <rex/thread.h>
+@@ -59,6 +64,16 @@ REXCVAR_DEFINE_BOOL(vulkan_tessellation_wireframe, false, "GPU/Vulkan",
+                     "Render tessellation as wireframe")
+     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+ 
++namespace {
++FILE* OpenCacheFile(const std::filesystem::path& path) {
++#if defined(HOD_ANDROID_WARM)
++  return rex::filesystem::OpenWarm(path, "a+b");
++#else
++  return rex::filesystem::OpenFile(path, "a+b");
++#endif
++}
++}  // namespace
++
+ namespace rex::graphics::vulkan {
+ 
+ namespace {
+@@ -419,7 +434,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   auto pipeline_storage_file_path =
+       shader_storage_shareable_root /
+       fmt::format("{:08X}.{}.vk.xpso", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo");
+-  pipeline_storage_file_ = rex::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
++  pipeline_storage_file_ = OpenCacheFile(pipeline_storage_file_path);
+   if (!pipeline_storage_file_) {
+     REXGPU_ERROR(
+         "Failed to open the Vulkan pipeline description storage file for "
+@@ -502,7 +517,7 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
+   // Initialize the Xenos shader storage stream.
+   auto shader_storage_file_path =
+       shader_storage_shareable_root / fmt::format("{:08X}.xsh", title_id);
+-  shader_storage_file_ = rex::filesystem::OpenFile(shader_storage_file_path, "a+b");
++  shader_storage_file_ = OpenCacheFile(shader_storage_file_path);
+   if (!shader_storage_file_) {
+     REXGPU_ERROR(
+         "Failed to open the guest shader storage file for writing, persistent "
+diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
+index e6be92b..189d3ae 100644
+--- a/src/input/input_system.cpp
++++ b/src/input/input_system.cpp
+@@ -123,6 +123,20 @@ void InputSystem::RefreshDevices() {
+     changed = true;
+   }
+ 
++#if defined(__ANDROID__)
++  // The virtual pad can attach just before Android removes the USB pad.
++  // Restore player one when only the touch device remains.
++  if (std::none_of(seen.begin(), seen.end(), [](const auto& info) {
++        return !info.synthetic && info.name != "Harmony touch controls";
++      })) {
++    for (auto& info : seen) {
++      if (info.name == "Harmony touch controls" && info.ordinal != 0) {
++        info.ordinal = 0;
++        changed = true;
++      }
++    }
++  }
++#endif
+   // Runs after the carry-forward pass so a new device cannot take an ordinal a
+   // live one is still holding. Lowest free rather than a growing counter,
+   // because a reconnected pad arrives as a new device and would otherwise walk
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index a8acf72..e3ed9c7 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -10,6 +10,9 @@
+  */
+ 
+ #include <array>
++#ifdef __ANDROID__
++void HodSampleTouch(uint16_t rising);
++#endif
+ #include <filesystem>
+ 
+ #include <rex/assert.h>
+@@ -199,7 +202,13 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+   auto is_active = this->is_active();
+ 
+   if (is_active) {
++#ifdef __ANDROID__
++    // SDL_PumpEvents belongs to the SDL UI thread. Joystick state can be
++    // refreshed here, before taking our locks, even while presentation waits.
++    SDL_UpdateJoysticks();
++#else
+     QueueControllerUpdate();
++#endif
+   }
+ 
+   auto guard = DrainAndLock();
+@@ -209,6 +218,12 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+     return X_ERROR_DEVICE_NOT_CONNECTED;
+   }
+ 
++#ifdef __ANDROID__
++  const auto previous = controller->latch.reported;
++  const auto buttons = controller->latch.sample(controller->state.gamepad.buttons, is_active);
++  controller->state_changed |= previous != buttons;
++  if (buttons & ~previous & 0xF000) ::HodSampleTouch(buttons & ~previous);
++#endif
+   // Make sure packet_number is only incremented by 1, even if there have been
+   // multiple updates between GetState calls. Also track `is_active` to
+   // increment the packet number if it changed.
+@@ -218,6 +233,9 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+     controller->state_changed = false;
+   }
+   std::memcpy(out_state, &controller->state, sizeof(*out_state));
++#ifdef __ANDROID__
++  out_state->gamepad.buttons = buttons;
++#endif
+   if (!is_active) {
+     // Simulate an "untouched" controller. When we become active again the
+     // pressed buttons aren't lost and will be visible again.
+@@ -425,6 +443,12 @@ void SDLInputDriver::HandleEvent(const SDL_Event& event) {
+   // This breaks the lock ordering inversion between controllers_mutex_ and
+   // SDL's internal joystick lock that caused deadlocks.
+   std::lock_guard<std::mutex> guard(event_queue_mutex_);
++#ifdef __ANDROID__
++  // Only events consumed by ProcessEventLocked. Preserve timestamps and order.
++  if (event.type != SDL_EVENT_GAMEPAD_ADDED && event.type != SDL_EVENT_GAMEPAD_REMOVED &&
++      event.type != SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.type != SDL_EVENT_GAMEPAD_BUTTON_UP &&
++      event.type != SDL_EVENT_GAMEPAD_AXIS_MOTION) return;
++#endif
+   pending_events_.push_back(event);
+ }
+ 
+@@ -605,6 +629,9 @@ void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& even
+   } else {
+     xbuttons &= ~xbutton;
+   }
++#ifdef __ANDROID__
++  controller.latch.change(controller.state.gamepad.buttons, xbuttons);
++#endif
+   controller.state.gamepad.buttons = xbuttons;
+   controller.state_changed = true;
+ }
+diff --git a/src/kernel/xam/xam_ui.cpp b/src/kernel/xam/xam_ui.cpp
+index f0f819e..0b50d1a 100644
+--- a/src/kernel/xam/xam_ui.cpp
++++ b/src/kernel/xam/xam_ui.cpp
+@@ -237,7 +237,11 @@ class MessageBoxDialog : public XamDialog {
+         default_button_(default_button),
+         chosen_button_(default_button) {
+     if (!title_.size()) {
++#ifdef __ANDROID__
++      title_ = "提示";
++#else
+       title_ = "Message Box";
++#endif
+     }
+   }
+ 
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index dfc83ce..31bfce1 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -67,6 +67,9 @@ set(REXSYSTEM_SOURCES
+ 
+ add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
+ add_library(rex::runtime ALIAS rexruntime)
++if(ANDROID)
++    target_sources(rexruntime PRIVATE hod_android.cpp)
++endif()
+ 
+ # Signal-path libc calls must not invoke the lazy dynamic linker on first fault.
+ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+diff --git a/src/system/function_dispatcher.cpp b/src/system/function_dispatcher.cpp
+index 0ea9766..615a371 100644
+--- a/src/system/function_dispatcher.cpp
++++ b/src/system/function_dispatcher.cpp
+@@ -13,6 +13,7 @@
+  *              role as a function dispatch table rather than a CPU emulator.
+  */
+ 
++#include <atomic>
+ #include <rex/assert.h>
+ #include <rex/dbg.h>
+ #include <rex/logging.h>
+@@ -30,6 +31,25 @@
+ namespace rex::runtime {
+ 
+ namespace {
++#if defined(__ANDROID__)
++// No new fields in the public dispatcher ABI. A writer invalidates all TLS
++// entries under dispatch_mutex_ BEFORE mutating the map. Misses always take
++// that mutex, so cannot cache a partially registered or unloaded module.
++std::atomic<uint64_t> dispatch_generation{1};
++struct DispatchEntry {
++  uint64_t generation;
++  const FunctionDispatcher* owner;
++  ::PPCFunc* target;
++  uint32_t address;
++};
++struct alignas(64) DispatchSet {
++  DispatchEntry first, second;
++};
++thread_local DispatchSet dispatch_cache[1024]{};
++void InvalidateDispatchCache() { dispatch_generation.fetch_add(1, std::memory_order_acq_rel); }
++#else
++void InvalidateDispatchCache() {}
++#endif
+ 
+ #if REX_PLATFORM_LINUX && REX_ARCH_AMD64
+ struct DispatchRestore {
+@@ -101,6 +121,7 @@ FunctionDispatcher::FunctionDispatcher(rex::memory::Memory* memory, ExportResolv
+ 
+ FunctionDispatcher::~FunctionDispatcher() {
+   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
++  InvalidateDispatchCache();
+   for (const auto& module : module_tables_) {
+     memory_->DestroyFunctionTable(module.code_base);
+   }
+@@ -387,6 +408,7 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
+     return false;
+   }
+ 
++  InvalidateDispatchCache();
+   function_table_[guest_address] = func;
+ 
+   if (!memory_->SetFunction(guest_address, func)) {
+@@ -404,9 +426,21 @@ bool FunctionDispatcher::SetFunction(uint32_t guest_address, ::PPCFunc* func) {
+ 
+ ::PPCFunc* FunctionDispatcher::GetFunction(uint32_t guest_address) {
+   if (guest_address & 3) return nullptr;
++#if defined(__ANDROID__)
++  auto& set = dispatch_cache[(guest_address * 2654435761u) >> 22];
++  const auto generation = dispatch_generation.load(std::memory_order_acquire);
++  for (auto* entry : {&set.first, &set.second}) {
++    if (entry->generation == generation && entry->owner == this &&
++        entry->address == guest_address) return entry->target;
++  }
++#endif
+   std::lock_guard<std::recursive_mutex> lock(dispatch_mutex_);
+   auto it = function_table_.find(guest_address);
+   if (it != function_table_.end()) {
++#if defined(__ANDROID__)
++    set.second = set.first;
++    set.first = {dispatch_generation.load(std::memory_order_acquire), this, it->second, guest_address};
++#endif
+     return it->second;
+   }
+   return nullptr;
+@@ -500,6 +534,7 @@ std::optional<std::pair<uint32_t, uint32_t>> FunctionDispatcher::UnregisterModul
+                                  return mti.code_base == code_base;
+                                });
+ 
++  InvalidateDispatchCache();
+   for (uint32_t addr : it->second.addresses) {
+     function_table_.erase(addr);
+     memory_->SetFunction(addr, nullptr);
+diff --git a/src/system/xthread.cpp b/src/system/xthread.cpp
+index ed5d9f5..1a53011 100644
+--- a/src/system/xthread.cpp
++++ b/src/system/xthread.cpp
+@@ -1,3 +1,6 @@
++#ifdef __ANDROID__
++void HodGameThread(bool active);
++#endif
+ /**
+  ******************************************************************************
+  * Xenia : Xbox 360 Emulator Research Project                                 *
+@@ -587,7 +590,17 @@ X_STATUS XThread::Terminate(int exit_code) {
+   return X_STATUS_SUCCESS;
+ }
+ 
++#ifdef __ANDROID__
++struct AndroidGameScope {
++  bool main;
++  explicit AndroidGameScope(bool is_main) : main(is_main) { if (main) ::HodGameThread(true); }
++  ~AndroidGameScope() { if (main) ::HodGameThread(false); }
++};
++#endif
+ void XThread::Execute() {
++#ifdef __ANDROID__
++  AndroidGameScope scope(main_thread_);
++#endif
+   REXSYS_NOISY_DEBUG("Execute thid {} (handle={:08X}, '{}', native={:08X})", thread_id_, handle(),
+                      thread_name_, thread_->system_id());
+ 
+diff --git a/src/ui/imgui_drawer.cpp b/src/ui/imgui_drawer.cpp
+index 48316b2..e27e195 100644
+--- a/src/ui/imgui_drawer.cpp
++++ b/src/ui/imgui_drawer.cpp
+@@ -179,6 +179,14 @@ void ImGuiDrawer::Initialize() {
+       0x00FF,  // Basic Latin + Latin Supplement
+       0,
+   };
++#ifdef __ANDROID__
++  static const ImWchar zh[] = {0x20, 0xFF, 0x2000, 0x206F, 0x3000, 0x30FF,
++                               0x4E00, 0x9FFF, 0xFF00, 0xFFEF, 0};
++  const char* path = "/system/fonts/ZUKChinese.ttf";
++  if (std::filesystem::exists(path)) {
++    io.Fonts->AddFontFromFileTTF(path, 22.0f, &font_config, zh);
++  } else
++#endif
+   io.Fonts->AddFontFromMemoryCompressedBase85TTF(kProggyTinyCompressedDataBase85, 10.0f,
+                                                  &font_config, font_glyph_ranges);
+ 
+diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
+index 7360ed9..c6d8c55 100644
+--- a/src/ui/presenter.cpp
++++ b/src/ui/presenter.cpp
+@@ -19,6 +19,17 @@
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+ #include <rex/ui/presenter.h>
++#ifdef __ANDROID__
++void HodFrameSubmitted();
++#include <condition_variable>
++#include <chrono>
++namespace {
++// One Android window. The predicate belongs to its presenter, no retained
++// pointers or timer callbacks that could outlive the surface.
++std::mutex overlay_mutex;
++std::condition_variable overlay_ready;
++}
++#endif
+ #include <rex/ui/window.h>
+ 
+ #if defined(REX_HAS_FIDELITYFX_RUNTIME) && REX_HAS_FIDELITYFX_RUNTIME
+@@ -443,6 +454,16 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+   // reconnect).
+   bool draw_ui = !ui_drawers_.empty();
+   bool do_paint = force_paint || draw_ui;
++#ifdef __ANDROID__
++  // The SDK's persistent ImGui drawer requeues a paint after every frame.
++  // Sleep until the guest has a frame instead of pumping SDL in a hot loop.
++  // Native dialogs that block guest rendering still get a periodic refresh.
++  if (draw_ui && !force_paint && !ui_thread_paint_requested_.load()) {
++    std::unique_lock guard(overlay_mutex);
++    overlay_ready.wait_for(guard, std::chrono::milliseconds(24),
++        [this] { return ui_thread_paint_requested_.load(); });
++  }
++#endif
+   // Reset ui_thread_paint_requested_ unconditionally also, regardless of
+   // whether the UI needs to be drawn - the flag may be set to try reconnecting,
+   // for example.
+@@ -541,6 +562,13 @@ void Presenter::PaintFromUIThread(bool force_paint) {
+       request_repaint_at_tick = true;
+     }
+   }
++#ifdef __ANDROID__
++  if (request_repaint_at_tick && !request_repaint_immediately && window_) {
++    // Leave ui_thread_paint_requested_ for the producer to set.
++    window_->RequestPaint();
++    return;
++  }
++#endif
+   if (request_repaint_at_tick || request_repaint_immediately) {
+     RequestPaintOrConnectionRecoveryViaWindow(request_repaint_immediately);
+   }
+@@ -613,6 +641,9 @@ bool Presenter::RefreshGuestOutput(
+     guest_output_mailbox_writable_ = (3 - last_acquired - guest_output_mailbox_writable_) % 3;
+   }
+ 
++#ifdef __ANDROID__
++  ::HodFrameSubmitted();
++#endif
+   // Trigger the presentation on the host.
+   PaintResult paint_result = PaintResult::kNotPresented;
+   {
+@@ -1418,6 +1449,12 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
+     // Invalidation pending already, no need to do it twice.
+     return false;
+   }
++#ifdef __ANDROID__
++  {
++    std::lock_guard guard(overlay_mutex);
++    overlay_ready.notify_one();
++  }
++#endif
+   if (force_ui_thread_paint_tick) {
+     ForceUIThreadPaintTick();
+   }
+diff --git a/src/ui/surface_android.cpp b/src/ui/surface_android.cpp
+index a524cae..ac2bd01 100644
+--- a/src/ui/surface_android.cpp
++++ b/src/ui/surface_android.cpp
+@@ -29,3 +29,32 @@ bool AndroidNativeWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& heig
+ 
+ }  // namespace ui
+ }  // namespace rex
++
++#ifdef __ANDROID__
++#include <android/native_window_jni.h>
++#include <jni.h>
++#include <memory>
++#include <mutex>
++
++namespace {
++std::mutex canvas_lock;
++std::shared_ptr<ANativeWindow> canvas_target;
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_net_dojutsu_harmony_NativeCanvas_setProducer(JNIEnv* env, jclass, jobject surface) {
++  std::shared_ptr<ANativeWindow> next;
++  if (surface) {
++    if (auto* p = ANativeWindow_fromSurface(env, surface)) {
++      next = std::shared_ptr<ANativeWindow>(p, ANativeWindow_release);
++    }
++  }
++  std::lock_guard guard(canvas_lock);
++  canvas_target = std::move(next);
++}
++
++std::shared_ptr<ANativeWindow> HodCanvasTarget() {
++  std::lock_guard guard(canvas_lock);
++  return canvas_target;
++}
++#endif
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index c181baa..153f4b0 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -403,6 +403,10 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+   }
+ #elif REX_PLATFORM_ANDROID
+   if (allowed_types & Surface::kTypeFlag_AndroidNativeWindow) {
++    if (auto canvas = HodCanvasTarget()) {
++      REXLOG_INFO("HoD Canvas active: rendering guest + dialogs to Android texture");
++      return std::make_unique<AndroidNativeWindowSurface>(std::move(canvas));
++    }
+     SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
+     auto* native_window = static_cast<ANativeWindow*>(
+         SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
+diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
+index 7944bf0..db13abf 100644
+--- a/thirdparty/CMakeLists.txt
++++ b/thirdparty/CMakeLists.txt
+@@ -126,7 +126,7 @@ target_compile_options(aes128 PRIVATE -w)
+ 
+ # libmspack - LZX decompression (only lzxd.c needed for XEX decompression)
+ # Uses cabextract version which has all needed headers in one place
+-set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/cabextract/mspack")
++set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/libmspack/mspack")
+ add_library(mspack STATIC
+     ${MSPACK_DIR}/lzxd.c
+ )
+diff --git a/include/rex/hod_timing.h b/include/rex/hod_timing.h
+new file mode 100644
+index 0000000..8739713
+--- /dev/null
++++ b/include/rex/hod_timing.h
+@@ -0,0 +1,40 @@
++#pragma once
++#include <cstdint>
++namespace rex::hod {
++// Deadlines in 1/60 ns to avoid accumulating the fractional nanosecond.
++// A late display callback is never counted twice after a timer fallback.
++struct TickSchedule {
++  static constexpr int64_t period = 1000000000;
++  static constexpr int64_t slack = 1800000;
++  int64_t next = 0;
++  void reset(int64_t now, int64_t pulse) {
++    next = (pulse > 0 && pulse <= now && now - pulse < 15000000 ? pulse : now) * 60 + period;
++  }
++  int64_t deadline() const { return (next + 59) / 60; }
++  bool ready(int64_t pulse) const { return pulse > 0 && pulse >= deadline() - slack; }
++  unsigned advance(int64_t now, int64_t pulse) {
++    if (now - deadline() > 250000000) {
++      reset(now, pulse);
++      return 1;
++    }
++    const int64_t anchor = ready(pulse) && pulse <= now ? pulse : now;
++    const int64_t late = (anchor + slack) * 60 - next;
++    if (late < 0) return 0;
++    const unsigned n = 1 + unsigned(late / period);
++    next += n * period;
++    // Track slow clock drift without moving the 60 Hz grid on a late callback.
++    const int64_t err = anchor * 60 - (next - period);
++    if (anchor == pulse && err > -slack * 60 && err < slack * 60) next += err / 16;
++    return n;
++  }
++};
++struct Buttons {
++  uint16_t rising = 0, reported = 0;
++  void change(uint16_t before, uint16_t after) { rising |= after & ~before; }
++  uint16_t sample(uint16_t held, bool active) {
++    reported = active ? uint16_t(held | rising) : 0;
++    rising = 0;
++    return reported;
++  }
++};
++}
+diff --git a/src/graphics/hod_batch.h b/src/graphics/hod_batch.h
+new file mode 100644
+index 0000000..237f262
+--- /dev/null
++++ b/src/graphics/hod_batch.h
+@@ -0,0 +1,8 @@
++#pragma once
++#include <cstdint>
++namespace rex::graphics::hod {
++// Only combine immediately available work. Never wait to fill a batch.
++constexpr bool CanPair(uint32_t consumed, uint32_t published, bool already_paired) {
++  return !already_paired && published != 0xBAADF00D && published != consumed;
++}
++}  // namespace rex::graphics::hod
+diff --git a/src/graphics/hod_clock.h b/src/graphics/hod_clock.h
+new file mode 100644
+index 0000000..6515181
+--- /dev/null
++++ b/src/graphics/hod_clock.h
+@@ -0,0 +1,43 @@
++#pragma once
++#include <cstdint>
++
++namespace rex::graphics::hod {
++
++// Keep the phase in guest ticks * millihertz. At 50 MHz a 60 Hz period
++// spans 833333 1/3 ticks. Never round that period once per frame.
++class FrameClock {
++ public:
++  FrameClock(uint64_t frequency, uint64_t now)
++      : frequency_(frequency), period_(frequency * 1000), previous_(now) {}
++
++  uint64_t advance(uint64_t now, uint64_t millihz) {
++    if (now < previous_ || rate_ != millihz) {
++      previous_ = now;
++      phase_ = 0;
++      rate_ = millihz;
++      return 0;
++    }
++    uint64_t delta = now - previous_;
++    previous_ = now;
++    // Allow normal catch-up. After a suspension, resume with one interrupt
++    // instead of delivering the suspended interval as a burst of callbacks.
++    if (delta > frequency_ / 4) {
++      phase_ = 0;
++      return 1;
++    }
++    phase_ += delta * rate_;
++    uint64_t due = phase_ / period_;
++    phase_ %= period_;
++    return due;
++  }
++
++  uint64_t remaining_ticks() const {
++    return (period_ - phase_ + rate_ - 1) / rate_;
++  }
++
++ private:
++  const uint64_t frequency_, period_;
++  uint64_t previous_, phase_ = 0, rate_ = 60000;
++};
++
++}  // namespace rex::graphics::hod
+diff --git a/src/graphics/hod_stats.h b/src/graphics/hod_stats.h
+new file mode 100644
+index 0000000..96ee8bb
+--- /dev/null
++++ b/src/graphics/hod_stats.h
+@@ -0,0 +1,47 @@
++#pragma once
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <chrono>
++
++namespace rex::graphics::hod {
++// Optional, local diagnostics. No overlay or per-frame logging. Sample the
++// property once on first swap, and count only successful output refreshes.
++struct SwapStats {
++  using Time = std::chrono::steady_clock;
++  bool enabled = false;
++  Time::time_point first{}, last{};
++  int frames = 0, late = 0, skipped = 0, failed = 0;
++  int64_t worst = 0, refresh = 0;
++
++  SwapStats() {
++    char value[PROP_VALUE_MAX]{};
++    enabled = __system_property_get("debug.hod.stats", value) == 1 && value[0] == '1';
++  }
++  void Record(Time::time_point start, bool ok) {
++    if (!ok) {
++      ++failed;
++      return;
++    }
++    auto gap = std::chrono::duration_cast<std::chrono::microseconds>(start - last).count();
++    last = start;
++    if (first == Time::time_point{} || gap > 1000000) {
++      first = start;
++      frames = late = skipped = failed = 0;
++      worst = refresh = 0;
++      return;
++    }
++    ++frames;
++    late += gap > 25000;
++    if (gap > worst) worst = gap;
++    refresh += std::chrono::duration_cast<std::chrono::microseconds>(Time::now() - start).count();
++    double seconds = std::chrono::duration<double>(start - first).count();
++    if (seconds < 2) return;
++    __android_log_print(ANDROID_LOG_INFO, "HoDFrames",
++        "fps=%.2f frames=%d slow=%d worst_us=%lld refresh_us=%lld incomplete=%d failed=%d",
++        frames/seconds, frames, late, (long long)worst, (long long)(refresh/frames), skipped, failed);
++    first = start;
++    frames = late = skipped = failed = 0;
++    worst = refresh = 0;
++  }
++};
++}  // namespace rex::graphics::hod
+diff --git a/src/system/hod_android.cpp b/src/system/hod_android.cpp
+new file mode 100644
+index 0000000..e6ba5ad
+--- /dev/null
++++ b/src/system/hod_android.cpp
+@@ -0,0 +1,128 @@
++#include <jni.h>
++#include <android/log.h>
++#include <sys/system_properties.h>
++#include <atomic>
++#include <SDL3/SDL_joystick.h>
++#include <chrono>
++#include <condition_variable>
++#include <mutex>
++#include <rex/hod_timing.h>
++
++namespace {
++using Clock = std::chrono::steady_clock;
++using Ns = std::chrono::nanoseconds;
++std::mutex lock;
++std::condition_variable available;
++int64_t latest = 0;
++std::atomic<int64_t> touch_ms[4]{};
++bool timing_enabled() {
++  static const bool enabled = [] {
++    char value[PROP_VALUE_MAX]{};
++    return __system_property_get("debug.hod.stats", value) == 1 && value[0] == '1';
++  }();
++  return enabled;
++}
++int64_t now_ns() {
++  return std::chrono::duration_cast<Ns>(Clock::now().time_since_epoch()).count();
++}
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_net_dojutsu_harmony_FramePacing_nativePulse(JNIEnv*, jclass, jlong stamp) {
++  timing_enabled();
++  {
++    std::lock_guard guard(lock);
++    if (stamp && stamp <= latest) return;
++    latest = stamp;
++  }
++  available.notify_one();
++}
++
++extern "C" JNIEXPORT void JNICALL
++Java_net_dojutsu_harmony_TouchControls_nativeFlushPad(JNIEnv*, jclass) {
++  SDL_UpdateJoysticks();
++}
++
++extern "C" JNIEXPORT unsigned HodNextTick() {
++  static thread_local rex::hod::TickSchedule cadence;
++  std::unique_lock guard(lock);
++  int64_t now = now_ns();
++  if (!cadence.next) cadence.reset(now, latest);
++  // If Android stops posting frames (e.g. a recreated surface), retain a
++  // bounded timer fallback and allow the worker to join on shutdown.
++  const auto wake = Clock::time_point(Ns(cadence.deadline() + 1600000));
++  available.wait_until(guard, wake, [&] { return cadence.ready(latest); });
++  return cadence.advance(now_ns(), latest);
++}
++#include <atomic>
++#include <android/api-level.h>
++#include <dlfcn.h>
++#include <unistd.h>
++
++namespace {
++std::atomic<int32_t> game_tid{0};
++// Resolve the API 33 hint functions only on systems that provide them.
++struct HintSession {
++  struct Manager;
++  struct Session;
++  using Create = Session* (*)(Manager*, const int32_t*, size_t, int64_t);
++  using Report = int (*)(Session*, int64_t);
++  using Close = void (*)(Session*);
++  Session* session = nullptr;
++  Report report = nullptr;
++  Close close = nullptr;
++  int64_t last = 0;
++  int32_t thread = 0;
++  void begin(int32_t main) {
++    if (session) close(session);
++    thread = main;
++    session = nullptr;
++    last = 0;
++    if (android_get_device_api_level() < 33 || !main) return;
++    static void* const lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
++    if (!lib) return;
++    auto manager = reinterpret_cast<Manager* (*)()>(dlsym(lib, "APerformanceHint_getManager"));
++    auto create = reinterpret_cast<Create>(dlsym(lib, "APerformanceHint_createSession"));
++    report = reinterpret_cast<Report>(dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
++    close = reinterpret_cast<Close>(dlsym(lib, "APerformanceHint_closeSession"));
++    if (!manager || !create || !report || !close) return;
++    int32_t threads[] = {main, gettid()};
++    if (auto* m = manager()) session = create(m, threads, 2, 16666667);
++  }
++  ~HintSession() { if (session) close(session); }
++  void frame() {
++    int32_t main = game_tid.load(std::memory_order_relaxed);
++    if (thread != main) begin(main);
++    if (!session) return;
++    const int64_t current = now_ns();
++    const int64_t duration = current - last;
++    last = current;
++    if (duration > 0 && duration < 100000000) report(session, duration);
++  }
++};
++}
++void HodGameThread(bool active) {
++  game_tid.store(active ? gettid() : 0, std::memory_order_relaxed);
++}
++void HodFrameSubmitted() {
++  static thread_local HintSession hints;
++  hints.frame();
++}
++
++// Measure Android MotionEvent uptime to the first rising XInput sample.
++// Only A/B/X/Y on the touch pad are timed. No per-button data is logged.
++extern "C" JNIEXPORT void JNICALL
++Java_net_dojutsu_harmony_TouchControls_nativeTimePress(JNIEnv*, jclass, jint button, jlong ms) {
++  if (timing_enabled() && button >= 0 && button < 4)
++    touch_ms[button].store(ms, std::memory_order_release);
++}
++void HodSampleTouch(uint16_t rising) {
++  if (!timing_enabled()) return;
++  for (int i = 0; i < 4; ++i) {
++    if (!(rising & (0x1000u << i))) continue;
++    const auto stamp = touch_ms[i].exchange(0, std::memory_order_acquire);
++    if (!stamp) continue;
++    const auto elapsed = now_ns() / 1000 - stamp * 1000;
++    __android_log_print(ANDROID_LOG_INFO,"HoDInput","touch_to_poll_us=%lld",(long long)elapsed);
++  }
++}
+diff --git a/tests/hod_clock_test.cpp b/tests/hod_clock_test.cpp
+new file mode 100644
+index 0000000..db2898c
+--- /dev/null
++++ b/tests/hod_clock_test.cpp
+@@ -0,0 +1,101 @@
++#include "../src/graphics/hod_batch.h"
++#include "../src/graphics/hod_clock.h"
++#include "../include/rex/hod_timing.h"
++#include <array>
++#include <cstdio>
++#include <cstdlib>
++
++using namespace rex::graphics::hod;
++
++#define CHECK(x) do { if (!(x)) { std::printf("failure at %d\n", __LINE__); std::exit(1); } } while (0)
++
++int main() {
++  for (int hz : {60,120}) {
++    rex::hod::TickSchedule t;
++    constexpr int64_t epoch = 234000000000000;
++    t.reset(epoch,epoch);
++    unsigned ticks = 0;
++    for (int i = 1; i <= hz*1800; ++i) {
++      const int64_t stamp=epoch+i*1000000000LL/hz;
++      if (t.ready(stamp)) ticks+=t.advance(stamp+500000, stamp);
++      CHECK(!t.ready(stamp));
++    }
++    CHECK(ticks == 108000);
++    const auto fallback=t.deadline();
++    CHECK(t.advance(fallback+1600000,0)==1);
++    CHECK(!t.ready(fallback));
++    CHECK(t.advance(t.deadline()+50000000,0)==4);
++    CHECK(t.advance(t.deadline()+3000000000LL,0)==1);
++  }
++  rex::hod::Buttons a, b;
++  a.change(0,1);
++  a.change(1,0);
++  CHECK(b.sample(0,true)==0);
++  CHECK(a.sample(0,true)==1);
++  CHECK(a.sample(0,true)==0);
++  a.change(0,2);
++  CHECK(a.sample(2,true)==2);
++  CHECK(a.sample(2,true)==2);
++  CHECK(a.sample(0,true)==0);
++  a.change(0,8);
++  CHECK(a.sample(8,false)==0);
++  CHECK(a.sample(0,true)==0);
++  std::puts("PASS 30 min at 60/120 Hz, fallback, resume, short taps, release and independent pads");
++  constexpr uint64_t f = 50000000;
++  constexpr uint64_t unit = f * 1000;
++  for (uint64_t rate : {24000, 59940, 60000, 120000, 240000, 1000000}) {
++    FrameClock c(f, 0);
++    CHECK(c.advance(0, rate) == 0);
++    uint64_t t = 0;
++    for (uint64_t n = 1; n <= 1000000; ++n) {
++      t += c.remaining_ticks();
++      CHECK(t == (unit * n + rate - 1) / rate);
++      CHECK(c.advance(t - 1, rate) == 0);
++      CHECK(c.remaining_ticks() == 1);
++      CHECK(c.advance(t, rate) == 1);
++      CHECK(c.advance(t, rate) == 0);
++    }
++  }
++  std::puts("PASS 6 rates x 1,000,000 deadlines, no early, duplicate or lost tick");
++  FrameClock c(f, 0);
++  CHECK(c.advance(f / 10, 60000) == 6);
++  CHECK(c.advance(f / 10 + f / 4, 60000) == 15);
++  CHECK(c.advance(f * 3600, 60000) == 1);
++  CHECK(c.remaining_ticks() == 833334);
++  CHECK(c.advance(100, 60000) == 0);
++  CHECK(c.advance(100, 1000000) == 0);
++  CHECK(c.advance(50100, 1000000) == 1);
++  CHECK(c.advance(60000, 60000) == 0);
++  CHECK(c.remaining_ticks() == 833334);
++  std::puts("PASS catch-up, long suspend, rollback and mode changes");
++  CHECK(!CanPair(42, 42, false));
++  CHECK(!CanPair(42, 0xBAADF00D, false));
++  CHECK(!CanPair(42, 13, true));
++  CHECK(CanPair(42, 13, false));
++  CHECK(CanPair(42, 99, false));
++  std::puts("PASS batch limit, ring wrap, idle and sentinel");
++  // Identical synthetic timer overshoot and interrupt workload in both loops.
++  // This exercises timer scheduling only; there is no Android or GPU here.
++  constexpr std::array<uint64_t,5> delay_us{50, 100, 120, 300, 400};
++  for (bool fixed : {false, true}) {
++    FrameClock timer(f, 0);
++    uint64_t t=0, count=0, wakes=0, total_late=0, worst=0;
++    while (count<3600) {
++      t += (fixed ? timer.remaining_ticks() : f/1000) + delay_us[wakes % delay_us.size()]*50;
++      ++wakes;
++      auto due = fixed ? timer.advance(t, 60000) : t/(f/60)-count;
++      while (due--) {
++        ++count;
++        auto deadline = fixed ? (unit*count + 59999)/60000 : count*(f/60);
++        auto late=t-deadline;
++        total_late+=late;
++        if (late>worst) worst=late;
++        t+=50*50;
++        if (fixed) CHECK(timer.advance(t,60000)==0);
++      }
++    }
++    std::printf("MODEL %s 3600 interrupts, %llu wakes, mean late %.1f us, max %.1f us\n",
++                fixed ? "deadline" : "poll", (unsigned long long)wakes,
++                double(total_late)/(count*50), double(worst)/50);
++  }
++}

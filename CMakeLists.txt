@@ -21,6 +21,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_
         "Use native generated guest memory access on Linux x86-64" ON)
 endif()
 
+if(ANDROID)
+    # Every shared library the APK ships (the game as libmain.so and the
+    # per-module libraries) lands in one folder for packaging.
+    set(HARMONY_ANDROID_LIB_DIR "${CMAKE_BINARY_DIR}/android-libs/arm64-v8a")
+    set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${HARMONY_ANDROID_LIB_DIR}")
+endif()
+
 include(generated/rexglue.cmake)
 
 # rexruntime exposes public UI headers that include imgui.h, but its build-tree
@@ -43,8 +50,16 @@ set(HARMONYRECOMP_SOURCES
     src/chapter_unlock_hooks.cpp
 )
 
+if(ANDROID)
+    list(INSERT HARMONYRECOMP_SOURCES 3 src/team_search_diag_hooks.cpp)
+endif()
+
 if(WIN32)
     add_executable(harmonyrecomp WIN32 ${HARMONYRECOMP_SOURCES})
+elseif(ANDROID)
+    # SDLActivity loads the game as libmain.so and enters through SDL_main.
+    add_library(harmonyrecomp SHARED ${HARMONYRECOMP_SOURCES})
+    set_target_properties(harmonyrecomp PROPERTIES OUTPUT_NAME main)
 else()
     add_executable(harmonyrecomp ${HARMONYRECOMP_SOURCES})
 endif()
@@ -56,8 +71,56 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         src/linux_first_run.cpp src/dlc_manifest.cpp)
     # The opt-in Vulkan diagnostic includes the SDK's RenderDoc API header.
     target_link_libraries(harmonyrecomp PRIVATE renderdoc)
+elseif(ANDROID)
+    rexglue_setup_target(harmonyrecomp GPU_PLUGINS xenos
+        ENTRYPOINT "${CMAKE_CURRENT_SOURCE_DIR}/src/android_main.cpp")
+    target_link_libraries(harmonyrecomp PRIVATE SDL3::SDL3 android log)
+    # The SDK's shared pieces (runtime, SDL, GPU plugin) join the game and its
+    # module libraries in the packaging folder.
+    add_custom_target(harmonyrecomp_android_libs ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${HARMONY_ANDROID_LIB_DIR}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_FILE:rex::runtime>
+            $<TARGET_FILE:SDL3::SDL3>
+            $<TARGET_FILE:rex::gpu-xenos>
+            "${HARMONY_ANDROID_LIB_DIR}"
+        VERBATIM)
+    add_dependencies(harmonyrecomp_android_libs harmonyrecomp)
+    # First-run import for the start screen: the same steps as the PC's
+    # harmonyrecomp-import --aggregate --install-dlc, called from Java.
+    add_library(harmonyimport SHARED
+        src/android_import.cpp
+        src/game_data.cpp
+        src/dlc_manifest.cpp
+        thirdparty/crypto/sha256.cpp)
+    target_include_directories(harmonyimport PRIVATE src thirdparty/crypto)
+    target_link_libraries(harmonyimport PRIVATE rex::runtime log)
+    add_dependencies(harmonyrecomp_android_libs harmonyimport)
 else()
     rexglue_setup_target(harmonyrecomp GPU_PLUGINS xenos)
+endif()
+
+# Compile only the Android entrypoint against the matching prebuilt runtime.
+# Keep DLC and SDL from the 0.43-zh package, including their external ABI.
+if(ANDROID AND HOD_ANDROID_LIBS AND REXSDK_DIR)
+    add_library(hod_main SHARED
+        ${HARMONYRECOMP_SOURCES} src/android_main.cpp src/native_bounds.cpp
+        "${REXSDK_DIR}/src/ui/windowed_app_main_sdl.cpp"
+        "${REXSDK_DIR}/src/ui/rex_app.cpp"
+        $<TARGET_OBJECTS:harmonyrecomp_recomp>)
+    set_target_properties(hod_main PROPERTIES OUTPUT_NAME main
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/hod")
+    target_include_directories(hod_main PRIVATE $<TARGET_PROPERTY:harmonyrecomp,INCLUDE_DIRECTORIES>)
+    target_compile_definitions(hod_main PRIVATE REXGLUE_BUILD_CONFIG="Release"
+        REXGLUE_CUSTOM_ENTRYPOINT=1 REX_HAS_VULKAN=1 SPDLOG_COMPILED_LIB SPDLOG_FMT_EXTERNAL)
+    target_compile_options(hod_main PRIVATE -fexperimental-library -ffp-contract=off -g0)
+    target_link_directories(hod_main PRIVATE "${REXSDK_DIR}/out/linux-arm64")
+    target_link_libraries(hod_main PRIVATE -lrexruntime -lSDL3 android log -lspdlog -lfmt)
+endif()
+
+if(ANDROID)
+    # Host-side tools and tests are not built for the device.
+    return()
 endif()
 
 add_executable(harmonyrecomp-import

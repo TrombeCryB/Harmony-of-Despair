@@ -20,13 +20,6 @@ namespace fs = std::filesystem;
 namespace harmony::game_data {
 namespace {
 
-// STFS entry paths use guest '\' separators; on POSIX that is an ordinary
-// file-name character, so convert before building a host path.
-fs::path GuestRelativePath(std::string guest) {
-  std::replace(guest.begin(), guest.end(), '\\', '/');
-  return fs::u8path(guest);
-}
-
 constexpr uint32_t kXex2Magic = 0x58455832;
 constexpr uint32_t kExecutionInfoKey = 0x00040006;
 constexpr std::string_view kInstallMarker = ".harmonyrecomp-install.json";
@@ -230,6 +223,14 @@ bool WriteInstallMarker(const fs::path& root, const XexIdentity& identity, std::
     return false;
   }
   return true;
+}
+
+// STFS entry paths use Xbox-style '\' separators. Convert them before building a host
+// path, otherwise POSIX hosts (Linux, Android) treat "dir\file" as one file name.
+fs::path GuestRelativePath(const std::string& guest_path) {
+  std::string normalized = guest_path;
+  std::replace(normalized.begin(), normalized.end(), '\\', '/');
+  return fs::u8path(normalized);
 }
 
 bool SafeRelativePath(const fs::path& path) {
